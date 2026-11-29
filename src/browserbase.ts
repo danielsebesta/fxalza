@@ -3,6 +3,8 @@
 // about 20 s. So the session is kept open and reused: later pages are a navigation away. It is closed after a while without
 // requests, which also keeps the browser hours of the plan from running when nobody asks for anything.
 
+import { apiFetch } from "./proxy.ts";
+
 const API = "https://api.browserbase.com/v1";
 const IDLE_MS = Number(process.env.BROWSERBASE_IDLE_MS ?? 120_000);
 const SESSION_TIMEOUT_S = Number(process.env.BROWSERBASE_SESSION_TIMEOUT_S ?? 900);
@@ -93,7 +95,7 @@ let inUse = 0;
 
 async function release(l: Live): Promise<void> {
   l.cdp.close();
-  await fetch(`${API}/sessions/${l.id}`, { method: "POST", headers: headers(), body: JSON.stringify({ status: "REQUEST_RELEASE" }) }).catch(() => {});
+  await apiFetch(`${API}/sessions/${l.id}`, { method: "POST", headers: headers(), body: JSON.stringify({ status: "REQUEST_RELEASE" }) }).catch(() => {});
   console.log(`[browserbase] session ${l.id} released`);
 }
 
@@ -108,7 +110,7 @@ function armIdle(l: Live): void {
 
 async function open(): Promise<Live> {
   const started = Date.now();
-  const res = await fetch(`${API}/sessions`, {
+  const res = await apiFetch(`${API}/sessions`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify({ timeout: SESSION_TIMEOUT_S, ...(process.env.BROWSERBASE_PROJECT_ID ? { projectId: process.env.BROWSERBASE_PROJECT_ID } : {}) }),

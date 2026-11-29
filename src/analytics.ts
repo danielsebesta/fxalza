@@ -1,4 +1,6 @@
 // Server-side Umami events. No script reaches visitors and no cookies are set; nothing is sent when UMAMI_WEBSITE_ID is empty.
+import { apiFetch } from "./proxy.ts";
+
 const WEBSITE_ID = process.env.UMAMI_WEBSITE_ID ?? "";
 const ENDPOINT = `${(process.env.UMAMI_URL ?? "https://cloud.umami.is").replace(/\/+$/, "")}/api/send`;
 const HOSTNAME = new URL(process.env.PUBLIC_URL ?? "https://fxalza.cz").hostname;
@@ -41,7 +43,7 @@ let lastError = 0;
 export function track(e: TrackEvent): void {
   if (!WEBSITE_ID || inFlight >= MAX_IN_FLIGHT) return;
   inFlight++;
-  fetch(ENDPOINT, {
+  apiFetch(ENDPOINT, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": e.visitorUa || SERVER_UA },
     body: JSON.stringify({

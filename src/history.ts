@@ -2,6 +2,7 @@
 // it holds nothing up for long, and when it fails the line is simply left out. Only Alza.cz and Alza.sk are followed there (Shop.history).
 import { readBodyCapped } from "./fetcher.ts";
 import { texts } from "./i18n.ts";
+import { apiFetch } from "./proxy.ts";
 import { formatMoney, type Shop } from "./shops.ts";
 
 const ENABLED = process.env.HISTORY !== "0";
@@ -46,7 +47,7 @@ export async function fetchPriceHistory(shop: Shop, id: string): Promise<PriceHi
   if (!ENABLED || !shop.history) return null;
   const product = `https://${shop.host}/-d${id}.htm`;
   try {
-    const res = await fetch(`${API}?url=${encodeURIComponent(product)}`, {
+    const res = await apiFetch(`${API}?url=${encodeURIComponent(product)}`, {
       headers: { accept: "application/json", "user-agent": USER_AGENT },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });

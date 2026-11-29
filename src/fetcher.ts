@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { track } from "./analytics.ts";
 import { browserbaseEnabled, browserbaseRun, stopBrowserbase } from "./browserbase.ts";
+import { apiFetch } from "./proxy.ts";
 import { OverloadedError, Sidecar, type SidecarStats } from "./sidecar.ts";
 
 export interface FetchResult {
@@ -251,7 +252,7 @@ export function keepWorkersWarm(): void {
   if (cfWorkers.length === 0 || WORKER_WARM_MS <= 0) return;
   const ping = (): void => {
     for (const w of cfWorkers) {
-      fetch(`${w.url}/?url=`, { headers: { "x-token": w.token }, signal: AbortSignal.timeout(5000) })
+      apiFetch(`${w.url}/?url=`, { headers: { "x-token": w.token }, signal: AbortSignal.timeout(5000) })
         .then((r) => r.body?.cancel())
         .catch(() => {});
     }
@@ -298,7 +299,7 @@ const providers: Provider[] = [
       free: true,
       enabled: () => true,
       async run(url, opts, timeoutMs, signal) {
-        const res = await fetch(`${w.url}/?url=${encodeURIComponent(url)}`, {
+        const res = await apiFetch(`${w.url}/?url=${encodeURIComponent(url)}`, {
           headers: { "x-token": w.token, ...(opts.headers?.Accept ? { accept: opts.headers.Accept } : {}) },
           signal: paidSignal(timeoutMs, signal),
         });
@@ -318,7 +319,7 @@ const providers: Provider[] = [
     supports: (url) => ALZA_JSON.test(url),
     run: (url, _opts, timeoutMs, signal) =>
       exa.run(async (key) => {
-        const res = await fetch("https://api.exa.ai/contents", {
+        const res = await apiFetch("https://api.exa.ai/contents", {
           method: "POST",
           headers: { "x-api-key": key, "Content-Type": "application/json" },
           // maxAgeHours 0 asks for a live fetch
@@ -350,7 +351,7 @@ const providers: Provider[] = [
       const unseen = `${url}${url.includes("?") ? "&" : "?"}fx=${randomUUID().slice(0, 8)}`;
       const ask = async (): Promise<Response> => {
         await freeTurn(signal);
-        return fetch("https://mcp.exa.ai/mcp", {
+        return apiFetch("https://mcp.exa.ai/mcp", {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_fetch_exa", arguments: { urls: [unseen], maxCharacters: 400_000 } } }),
@@ -382,7 +383,7 @@ const providers: Provider[] = [
     enabled: () => brightdata.available(),
     run: (url, opts, timeoutMs, signal) =>
       brightdata.run(async (key) => {
-        const res = await fetch("https://api.brightdata.com/request", {
+        const res = await apiFetch("https://api.brightdata.com/request", {
           method: "POST",
           headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -402,7 +403,7 @@ const providers: Provider[] = [
     run: (url, opts, timeoutMs, signal) =>
       scrapedo.run(async (key) => {
         const api = `https://api.scrape.do/?token=${key}&url=${encodeURIComponent(url)}&super=true&geoCode=${(opts.country ?? "CZ").toLowerCase()}`;
-        const res = await fetch(api, { signal: paidSignal(timeoutMs, signal) });
+        const res = await apiFetch(api, { signal: paidSignal(timeoutMs, signal) });
         return { status: res.status, body: await readBodyCapped(res) };
       }, signal),
   },
@@ -411,7 +412,7 @@ const providers: Provider[] = [
     enabled: () => firecrawl.available(),
     run: (url, opts, timeoutMs, signal) =>
       firecrawl.run(async (key) => {
-        const res = await fetch("https://api.firecrawl.dev/v1/scrape", {
+        const res = await apiFetch("https://api.firecrawl.dev/v1/scrape", {
           method: "POST",
           headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
           body: JSON.stringify({ url, formats: ["rawHtml"], location: { country: opts.country ?? "CZ" }, timeout: timeoutMs }),

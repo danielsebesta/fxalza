@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type http from "node:http";
 import { BlockList, isIP } from "node:net";
+import { apiFetch } from "./proxy.ts";
 
 const DISCORD_PER_MIN = Number(process.env.RATE_DISCORD_PER_MIN ?? 30);
 const OTHER_PER_10MIN = Number(process.env.RATE_OTHER_PER_10MIN ?? 3);
@@ -40,7 +41,7 @@ let telegramRanges: BlockList = buildRanges(TELEGRAM_CIDRS).list;
 
 async function loadTelegramRanges(): Promise<boolean> {
   try {
-    const res = await fetch(TELEGRAM_RANGES_URL, { signal: AbortSignal.timeout(10_000) });
+    const res = await apiFetch(TELEGRAM_RANGES_URL, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const { list, count } = buildRanges((await res.text()).split("\n"));
     if (count === 0) throw new Error("no prefixes");
@@ -57,7 +58,7 @@ let discordRanges: BlockList | null = null;
 
 async function loadDiscordRanges(): Promise<boolean> {
   try {
-    const res = await fetch(DISCORD_RANGES_URL, { signal: AbortSignal.timeout(10_000) });
+    const res = await apiFetch(DISCORD_RANGES_URL, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = (await res.json()) as { prefixes?: { ipv4Prefix?: string; ipv6Prefix?: string }[] };
     const list = new BlockList();

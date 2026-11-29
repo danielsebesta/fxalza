@@ -4,6 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { cacheSize } from "./cache.ts";
 import { parseCfWorkers, sidecarStats } from "./fetcher.ts";
+import { apiFetch, apiProxy, tunnelSkipped } from "./proxy.ts";
 import { browserbaseEnabled } from "./browserbase.ts";
 import { SHOPS, SITE_APEX } from "./shops.ts";
 
@@ -23,7 +24,7 @@ const bad = (text: string): Result => ({ verdict: "bad", text });
 const unknown = (text: string): Result => ({ verdict: "unknown", text });
 
 async function get(url: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(CHECK_MS), redirect: "manual" });
+  const res = await apiFetch(url, { headers, signal: AbortSignal.timeout(CHECK_MS), redirect: "manual" });
   return { status: res.status, body: (await res.text()).slice(0, 400_000) };
 }
 
@@ -73,6 +74,7 @@ function describe(): string[] {
     `address      ${env("HOST") || "127.0.0.1"}:${env("PORT") || "8484"}, public ${env("PUBLIC_URL") || `https://${SITE_APEX}`}, shops ${shopDomains}`,
     `cache        ${cacheSize()} products, ttl ${num(Number(env("CACHE_TTL_MS") || 86_400_000) / 3600_000)} h, file ${env("CACHE_FILE") || "data/cache.json"}`,
     `sidecar      ${env("SIDECAR_DISABLED") === "1" ? "disabled" : `${sidecar.alive} of ${sidecar.workers} workers started (they start on demand)`}, proxy ${yes(!!env("ALZA_PROXY_URL"))}, warp key ${yes(!!env("WARP_PRIVATE_KEY"))}`,
+    `api proxy    ${apiProxy() ? `on, other services are called through ${apiProxy()} (Exa without a key directly)` : "off, other services are called directly"}`,
     `fetchers     cf workers ${workers.length}, brightdata ${keysOf("BRIGHTDATA_KEY").length}, scrape.do ${keysOf("SCRAPEDO_TOKEN").length}, firecrawl ${keysOf("FIRECRAWL_KEY").length}, exa ${keysOf("EXA_KEY").length}${Number(env("EXA_FREE_DAILY_MAX") || 1000) > 0 ? " and without a key" : ""}, browserbase ${browserbaseEnabled() ? 1 : 0}`,
     `paid budget  ${env("PAID_DAILY_MAX") || 300} requests a day (Bright Data, Scrape.do and Firecrawl together), Exa pages a day of its own: ${Number(env("EXA_DAILY_MAX") || 320) * keysOf("EXA_KEY").length} with keys, ${Number(env("EXA_FREE_DAILY_MAX") || 1000)} without`,
     `rate limits  discord ${env("RATE_DISCORD_PER_MIN") || 30}/min, others ${env("RATE_OTHER_PER_10MIN") || 3}/10 min, global ${env("RATE_GLOBAL_PER_MIN") || 45}/min, strict address check ${yes(env("DISCORD_IPS_STRICT") !== "0")}`,
@@ -91,7 +93,7 @@ export async function printStartupReport(): Promise<void> {
   checks.push([
     "outbound ip",
     get("https://api.ipify.org")
-      .then((r) => (r.status === 200 && /^[0-9a-f:.]{3,45}$/i.test(r.body.trim()) ? ok(`${r.body.trim()} (what Hlídač shopů and the other APIs see; the sidecar goes ${env("ALZA_PROXY_URL") ? "through its proxy" : "the same way"})`) : unknown(`HTTP ${r.status}`)))
+      .then((r) => (r.status === 200 && /^[0-9a-f:.]{3,45}$/i.test(r.body.trim()) ? ok(`${r.body.trim()} (what Hlídač shopů and the other APIs see${apiProxy() ? (tunnelSkipped("api.ipify.org") ? "; the proxy did not open, so directly" : ", through the proxy") : ""}; the sidecar goes ${env("ALZA_PROXY_URL") ? "through its proxy" : "directly"})`) : unknown(`HTTP ${r.status}`)))
       .catch(fail),
   ]);
 
