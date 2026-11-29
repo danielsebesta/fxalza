@@ -106,8 +106,9 @@ function refresh(shop: Shop, id: string, path: string): Promise<ProductData> {
       }
       const current = getCached(key, true);
       if (!current || current.fetchedAt !== produced.fetchedAt) return;
-      // A late fetch that found fewer tiers than the ones already served (typically none) must not wipe them.
-      if (benefits.length < current.benefits.length) return;
+      // A late fetch that found fewer tiers than the ones already served (typically none) must not wipe them. A complete one
+      // may well be shorter, its basic price can drop a row that was measured against the price of the page.
+      if (!complete && benefits.length < current.benefits.length) return;
       const { partial: _, ...rest } = current;
       putCached(key, { ...rest, benefits, ...(complete ? {} : { partial: true as const }) });
     };

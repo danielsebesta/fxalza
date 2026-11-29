@@ -219,6 +219,8 @@ function promoTag(c: PriceCandidate, shop: Shop): string {
 interface BenefitsResult {
   entries: BenefitEntry[];
   complete: boolean;
+  // the tiers the entries were built from, so they can be built again once the page has given a base price
+  tiers?: Map<string, TierResult>;
   later?: Promise<BenefitsResult>;
 }
 
@@ -271,7 +273,7 @@ async function fetchBenefits(shop: Shop, id: string, deadline: number): Promise<
     const b = gold?.hidden ? base : gold?.main?.amount;
     return a !== undefined && b !== undefined && base !== undefined && a < b - 0.004 && Math.abs(b - base) < 0.004 ? noLevy : null;
   };
-  const done = (m: Map<string, TierResult>): BenefitsResult => buildBenefits(m, shop, levyOf(m));
+  const done = (m: Map<string, TierResult>): BenefitsResult => ({ ...buildBenefits(m, shop, levyOf(m)), tiers: new Map(m) });
   // Every tier starts at once. Silver and Bronze used to wait for Gold and Basic, which put a whole round trip in front of
   // the club rows on every product that has them; a hidden Gold makes them hidden too, so the two requests are the price of
   // a card that arrives complete.
@@ -339,11 +341,13 @@ function isicPrice(isic: TierResult, basic: TierResult | undefined, shop: Shop):
   return null;
 }
 
-export function buildBenefits(byTier: Map<string, TierResult>, shop: Shop = CZ, levy: TierResult | null = null): BenefitsResult {
+// Every other price is measured against the basic list. While that one has not answered, the price of the page stands in for
+// it, rounded as a price list prints it, so the tiers that are in still make it onto the card. The result stays incomplete.
+export function buildBenefits(byTier: Map<string, TierResult>, shop: Shop = CZ, levy: TierResult | null = null, pagePrice: number | null = null): BenefitsResult {
   const t = texts(shop.lang);
   const money = (n: number): string => formatMoney(shop, n, true);
   const basic = byTier.get("Basic");
-  const base = basic?.main?.amount ?? null;
+  const base = basic ? (basic.main?.amount ?? null) : pagePrice === null ? null : moneyRound(pagePrice, shop);
   const entries: BenefitEntry[] = [];
   const percent = (amount: number): number | null =>
     base && base > amount ? ((base - amount) / base) * 100 : null;
@@ -947,15 +951,17 @@ export async function fetchProduct(
   // fetchBenefits answers by the deadline whatever the tiers are doing, so this wait is bounded and the card is built from
   // what is in rather than from nothing.
   const b = await benefitsPromise;
-  const benefits = b.entries;
+  const entriesOf = (r: BenefitsResult): BenefitEntry[] => (r.tiers && !r.tiers.has("Basic") ? buildBenefits(r.tiers, shop, null, price).entries : r.entries);
+  const benefits = entriesOf(b);
   const partial = !b.complete;
-  track({ url: "/benefits", name: "benefits", data: { outcome: b.complete ? "in_time" : "late", ms: Date.now() - benefitsStarted, entries: b.entries.length, complete: b.complete } });
+  track({ url: "/benefits", name: "benefits", data: { outcome: b.complete ? "in_time" : "late", ms: Date.now() - benefitsStarted, entries: benefits.length, complete: b.complete } });
   b.later
     ?.then(async (l) => {
       // a late update replaces the rows, so it needs the exact percents as well
       steps = await stepsPromise;
-      console.log(`[benefits] ${id} completed late (${l.entries.length})`);
-      deliver(l);
+      const entries = entriesOf(l);
+      console.log(`[benefits] ${id} completed late (${entries.length})`);
+      deliver({ ...l, entries });
     })
     .catch(lateFailed);
 
