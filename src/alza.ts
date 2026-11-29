@@ -119,6 +119,10 @@ export interface TierResult {
   main: PriceCandidate | null;
   promos: PriceCandidate[];
   compare?: number;
+  // what a hidden list prints all the same
+  listed?: number;
+  // Alza calls the price a discount of a price group
+  group?: boolean;
 }
 
 function findPricingNode(node: unknown, depth = 0): any | null {
@@ -154,12 +158,16 @@ function priceCandidate(v: any, promo = false): PriceCandidate | null {
   };
 }
 
-// priceType 7 is a price of the club or the program itself, 12 is Black Friday, which Alza gives per price group too (B2B pays
-// 2 990 where the club pays 3 489) but with the group type of the ordinary price. Equal to the basic price it is dropped later.
+// Price types that Alza gives per price group while it keeps the group type of the ordinary price: 7 is a price of the club or
+// the program itself, 9 a preorder price and 12 Black Friday (B2B pays 2 990 where the club pays 3 489). Equal to the basic
+// price such a one is dropped later.
+const GROUP_PRICE_TYPES = new Set([7, 9, 12]);
+
 export function computeTier(pricing: any, reference: boolean): Omit<TierResult, "tier"> {
   const main = pricing.mainPriceTag;
-  if (!reference && main?.priceGroupType === 0 && main.priceType !== 7 && main.priceType !== 12) {
-    return { hidden: true, selected: null, main: null, promos: [] };
+  if (!reference && main?.priceGroupType === 0 && !GROUP_PRICE_TYPES.has(main.priceType)) {
+    const listed = priceCandidate(main)?.amount;
+    return { hidden: true, selected: null, main: null, promos: [], ...(listed === undefined ? {} : { listed }) };
   }
   const mainCandidate = priceCandidate(main);
   let selected = mainCandidate;
@@ -177,7 +185,22 @@ export function computeTier(pricing: any, reference: boolean): Omit<TierResult, 
       return { hidden: true, selected: null, main: mainCandidate, promos, ...(compare ? { compare: compare.amount } : {}) };
     }
   }
-  return { hidden: false, selected, main: mainCandidate, promos, ...(compare ? { compare: compare.amount } : {}) };
+  return { hidden: false, selected, main: mainCandidate, promos, ...(compare ? { compare: compare.amount } : {}), ...(main?.priceGroupType > 0 ? { group: true } : {}) };
+}
+
+// The no-levy list is Gold and B2B together with the levy confirmed away, so it can undercut the Gold list for other reasons
+// than the levy. It counts as one only when Alza does not call it a group's discount, Gold costs what the basic list does and
+// no list prints a price that low. Hidden lists are looked at too: a kind of price this code does not know yet may cost a
+// card its club rows, but it must not turn into a levy.
+export function levyOf(noLevy: TierResult | null, byTier: Map<string, TierResult>): TierResult | null {
+  const a = noLevy?.main?.amount;
+  const base = byTier.get("Basic")?.main?.amount;
+  const gold = byTier.get("Gold");
+  if (!noLevy || noLevy.group || a === undefined || base === undefined || !gold) return null;
+  // a Gold list that gives no discount comes back hidden, and then it costs what the basic list does
+  const b = gold.hidden ? base : gold.main?.amount;
+  if (b === undefined || Math.abs(b - base) >= 0.004) return null;
+  return [...byTier.values()].every((t) => a < (t.main?.amount ?? t.listed ?? Infinity) - 0.004) ? noLevy : null;
 }
 
 export async function fetchTier(id: string, tier: TierDef, shop: Shop = CZ): Promise<TierResult | null> {
@@ -263,17 +286,7 @@ async function fetchBenefits(shop: Shop, id: string, deadline: number): Promise<
         noLevy = r;
       })
       .catch(() => {});
-  // That group can carry a club discount of its own, so it counts as a levy only when it undercuts the same group
-  // without the levy and that group costs what the basic list does.
-  const levyOf = (m: Map<string, TierResult>): TierResult | null => {
-    const a = (noLevy as TierResult | null)?.main?.amount;
-    const base = m.get("Basic")?.main?.amount;
-    // a Gold list that gives no discount comes back hidden, and then it costs what the basic list does
-    const gold = m.get("Gold");
-    const b = gold?.hidden ? base : gold?.main?.amount;
-    return a !== undefined && b !== undefined && base !== undefined && a < b - 0.004 && Math.abs(b - base) < 0.004 ? noLevy : null;
-  };
-  const done = (m: Map<string, TierResult>): BenefitsResult => ({ ...buildBenefits(m, shop, levyOf(m)), tiers: new Map(m) });
+  const done = (m: Map<string, TierResult>): BenefitsResult => ({ ...buildBenefits(m, shop, levyOf(noLevy, m)), tiers: new Map(m) });
   // Every tier starts at once. Silver and Bronze used to wait for Gold and Basic, which put a whole round trip in front of
   // the club rows on every product that has them; a hidden Gold makes them hidden too, so the two requests are the price of
   // a card that arrives complete.
