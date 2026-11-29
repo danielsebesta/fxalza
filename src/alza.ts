@@ -625,8 +625,7 @@ function quantitySteps(raw: unknown): QuantityStep[] {
 // never rejects
 async function fetchQuantitySteps(shop: Shop, id: string, budgetMs: number): Promise<QuantityStep[]> {
   if (budgetMs <= 0) return [];
-  const url = `https://${shop.host}/api/router/legacy/catalog/product/${id}?country=${shop.country}&pgrik=p__26752&ucik=u__401f1`;
-  const asked = fetchUrl(url, { headers: { Accept: "application/json" }, timeoutMs: budgetMs, workerStaggerMs: 400, optional: true, country: shop.country })
+  const asked = fetchUrl(productJsonUrl(shop, id), { headers: { Accept: "application/json" }, timeoutMs: budgetMs, workerStaggerMs: 400, optional: true, country: shop.country })
     .then((res) => (res.status === 200 ? quantitySteps(JSON.parse(res.body)?.data?.quantityDiscounts) : []))
     .catch(() => []);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -854,6 +853,10 @@ export function blackFridayEntry(html: string, shop: Shop): (BenefitEntry & { wa
   if (price === null) return null;
   const was = amount(/js-compare-price[^>]*>([^<]+)</i);
   const shown = Number(/-\s*(\d{1,2})(?:&nbsp;|\s| )*%/.exec(box)?.[1]);
+  return blackFridayLine(price, was, shown, shop);
+}
+
+function blackFridayLine(price: number, was: number | null, shown: number, shop: Shop): BenefitEntry & { was?: number } {
   return {
     kind: "blackfriday",
     label: "Black Friday",
@@ -882,36 +885,23 @@ export function withBlackFriday(benefits: BenefitEntry[], bf: (BenefitEntry & { 
   return [entry, ...rest];
 }
 
-export async function fetchProduct(
-  id: string,
-  path: string,
-  onLateBenefits?: (benefits: BenefitEntry[], complete: boolean) => void,
-  shop: Shop = CZ,
-): Promise<ProductData> {
-  const t = texts(shop.lang);
-  const benefitsStarted = Date.now();
-  const benefitsDeadline = benefitsStarted + BENEFITS_BUDGET_MS;
-  let blackFriday: ReturnType<typeof blackFridayEntry> = null;
-  let quantity: QuantityDiscount | null = null;
-  let steps: QuantityStep[] = [];
-  // the page decorations (Black Friday box, quantity discount) are added to the tiers on the way out, also on the late update
-  const decorate = (b: BenefitEntry[]): BenefitEntry[] => withQuantity(withBlackFriday(b, blackFriday, shop), withExactPercents(quantity, steps), shop);
-  const lateWithBf = onLateBenefits && ((b: BenefitEntry[], complete: boolean) => onLateBenefits(decorate(b), complete));
-  // The id is already known from the link, so the price tiers load while the page itself is still on its way.
-  const benefitsPromise: Promise<BenefitsResult> = BENEFITS_ENABLED
-    ? fetchBenefits(shop, id, benefitsDeadline).catch((e) => {
-        console.error(`[benefits] ${id}: ${e instanceof Error ? e.message : e}`);
-        return { entries: [], complete: false };
-      })
-    : Promise.resolve({ entries: [], complete: true });
-  // neither of these two rejects, so they are safe to leave behind when the page below fails
-  const historyPromise = fetchPriceHistory(shop, id);
+// What the card takes from the product itself, read from its page or, in place of that, from the product JSON.
+export interface PageData {
+  name: string | null;
+  price: number | null;
+  rating: number | null;
+  ratingCount: number | null;
+  brand: string | null;
+  description: unknown;
+  image: string | null;
+  url: string | null;
+  availability: string;
+  condition: string | null;
+  blackFriday: ReturnType<typeof blackFridayEntry>;
+  quantity: QuantityDiscount | null;
+}
 
-  const html = await getHtml(shop, path, hasProductData);
-  blackFriday = blackFridayEntry(html, shop);
-  quantity = parseQuantityDiscount(html, shop);
-  // does not hold the card past the time the price tiers have
-  const stepsPromise = quantity?.tiers.length ? fetchQuantitySteps(shop, id, Math.min(STEPS_BUDGET_MS, benefitsDeadline - Date.now())) : Promise.resolve([]);
+export function readPage(html: string, shop: Shop): PageData {
   const p = extractProductJsonLd(html);
   if (!p) throw new Error("no Product JSON-LD found on the page");
 
@@ -943,11 +933,150 @@ export async function fetchProduct(
     image = String(im.url);
   }
 
-  const condition = conditionText(offers?.itemCondition, html, shop);
-  const availability = availabilityKey(offers?.availability, html, shop);
+  return {
+    name: p.name === undefined || p.name === null ? null : String(p.name),
+    price,
+    rating,
+    ratingCount,
+    brand: p.brand?.name ? String(p.brand.name) : null,
+    description: p.description,
+    image,
+    url: offers?.url ? String(offers.url) : typeof p["@id"] === "string" ? String(p["@id"]).replace(/#.*$/, "") : null,
+    availability: availabilityKey(offers?.availability, html, shop),
+    condition: conditionText(offers?.itemCondition, html, shop),
+    blackFriday: blackFridayEntry(html, shop),
+    quantity: parseQuantityDiscount(html, shop),
+  };
+}
 
-  const claimed = offers?.url ? String(offers.url) : typeof p["@id"] === "string" ? String(p["@id"]).replace(/#.*$/, "") : null;
-  const claimedUrl = claimed && httpsUrlOn(claimed, `alza.${shop.tld}`);
+// Second hand goods are products of their own. Every shop ends their address the same way (opened, as new, used) and names the
+// grade in the stock label, which is gone once the thing is sold, so either of the two is enough.
+const SECOND_HAND_URL = /-(?:levne|sleva|bazar)-d\d+\.htm/i;
+const SECOND_HAND_LABEL = /rozbalen|zánovn|použit|repasovan|poškozen|felbontott|újszerű|használt|geöffnet|neuwertig|gebraucht/i;
+
+// The product JSON says what the page says, except for the maker, the quantity discount and whether a thing is second hand. Second
+// hand goods are therefore not read at all: no card is better than one that offers a used thing as a new one.
+export function readProductJson(body: string, shop: Shop, id: string): PageData | null {
+  let d: any;
+  try {
+    d = JSON.parse(body)?.data;
+  } catch {
+    return null;
+  }
+  // without an address there is no telling whether it is second hand
+  if (!d || typeof d.name !== "string" || !d.name || String(d.id) !== id || typeof d.url !== "string") return null;
+  const label = String(d.avail ?? "").replace(/"/g, "");
+  if (SECOND_HAND_URL.test(d.url) || SECOND_HAND_LABEL.test(label)) return null;
+  const positive = (v: unknown): number | null => (typeof v === "number" && v > 0 ? v : null);
+  const schema = d.can_buy === false ? "OutOfStock" : d.is_in_stock === false ? "PreOrder" : "InStock";
+  const tag = d.priceInfoV3?.mainPriceTag;
+  const header = String(tag?.headerText ?? "");
+  const now = tag?.priceType === 12 && /black friday/i.test(header) ? priceCandidate(tag)?.amount : undefined;
+  return {
+    name: d.name,
+    price: positive(d.priceNoCurrency),
+    rating: positive(d.rating),
+    ratingCount: positive(d.ratingCount),
+    brand: null,
+    description: d.spec,
+    image: typeof d.img === "string" && d.img ? d.img.split("?")[0]! : null,
+    url: d.url,
+    availability: availabilityKey(schema, `<span class="stcStock" title="${label}">`, shop),
+    condition: null,
+    blackFriday: now === undefined ? null : blackFridayLine(now, priceCandidate({ primaryPrice: tag.comparePrice })?.amount ?? null, Number(/-\s*(\d{1,2})\s*%/.exec(header)?.[1]), shop),
+    quantity: null,
+  };
+}
+
+const productJsonUrl = (shop: Shop, id: string): string =>
+  // without culture Alza answers a visitor from abroad in English
+  `https://${shop.host}/api/router/legacy/catalog/product/${id}?country=${shop.country}&pgrik=p__26752&ucik=u__401f1&culture=${shop.locale}`;
+
+// never rejects
+async function fetchProductJson(shop: Shop, id: string): Promise<PageData | null> {
+  try {
+    const res = await fetchUrl(productJsonUrl(shop, id), {
+      headers: { Accept: "application/json", "Accept-Language": `${shop.locale},${shop.lang};q=0.9,en;q=0.8` },
+      timeoutMs: 8000,
+      workerStaggerMs: 400,
+      country: shop.country,
+      valid: (body) => !!JSON.parse(body)?.data?.name,
+    });
+    return res.status === 200 ? readProductJson(res.body, shop, id) : null;
+  } catch {
+    return null;
+  }
+}
+
+// How long the page has before the product JSON is asked for beside it.
+const PAGE_FALLBACK_AFTER_MS = Number(process.env.PAGE_FALLBACK_AFTER_MS || 3000);
+
+// The product page, with the product JSON standing in when it does not come. That is asked for as soon as the page fails, or
+// beside a page that is still on its way, which is then waited for until the deadline of the price tiers. When both fail, the
+// error is the one of the page.
+async function fetchPage(shop: Shop, id: string, path: string, deadline: number): Promise<PageData> {
+  const page = getHtml(shop, path, hasProductData).then((html) => readPage(html, shop));
+  let failure: unknown;
+  page.catch((e) => {
+    failure = e;
+  });
+  // the page if it is here within ms, null when it is not or has failed
+  const pageWithin = (ms: number): Promise<PageData | null> =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), Math.max(0, ms));
+      page.then(resolve, () => resolve(null)).finally(() => clearTimeout(timer));
+    });
+  const early = await pageWithin(PAGE_FALLBACK_AFTER_MS);
+  if (early) return early;
+  // a product that is not there has no JSON either
+  if (failure instanceof UpstreamError && (failure.status === 404 || failure.status === 410)) throw failure;
+  const json = fetchProductJson(shop, id);
+  const first = await Promise.any([
+    page.then((data) => ({ data, standIn: false })),
+    json.then((data) => (data ? { data, standIn: true } : Promise.reject(new Error("no product JSON")))),
+  ]).catch(() => null);
+  if (!first) return page;
+  if (!first.standIn) return first.data;
+  const late = await pageWithin(deadline - Date.now());
+  if (late) return late;
+  console.warn(`[page] ${id} built from the product JSON, the page ${failure ? `failed (${failure instanceof Error ? failure.message : failure})` : "has not come"}`);
+  return first.data;
+}
+
+export async function fetchProduct(
+  id: string,
+  path: string,
+  onLateBenefits?: (benefits: BenefitEntry[], complete: boolean) => void,
+  shop: Shop = CZ,
+): Promise<ProductData> {
+  const t = texts(shop.lang);
+  const benefitsStarted = Date.now();
+  const benefitsDeadline = benefitsStarted + BENEFITS_BUDGET_MS;
+  let blackFriday: ReturnType<typeof blackFridayEntry> = null;
+  let quantity: QuantityDiscount | null = null;
+  let steps: QuantityStep[] = [];
+  // the page decorations (Black Friday box, quantity discount) are added to the tiers on the way out, also on the late update
+  const decorate = (b: BenefitEntry[]): BenefitEntry[] => withQuantity(withBlackFriday(b, blackFriday, shop), withExactPercents(quantity, steps), shop);
+  const lateWithBf = onLateBenefits && ((b: BenefitEntry[], complete: boolean) => onLateBenefits(decorate(b), complete));
+  // The id is already known from the link, so the price tiers load while the page itself is still on its way.
+  const benefitsPromise: Promise<BenefitsResult> = BENEFITS_ENABLED
+    ? fetchBenefits(shop, id, benefitsDeadline).catch((e) => {
+        console.error(`[benefits] ${id}: ${e instanceof Error ? e.message : e}`);
+        return { entries: [], complete: false };
+      })
+    : Promise.resolve({ entries: [], complete: true });
+  // neither of these two rejects, so they are safe to leave behind when the page below fails
+  const historyPromise = fetchPriceHistory(shop, id);
+
+  const page = await fetchPage(shop, id, path, benefitsDeadline);
+  blackFriday = page.blackFriday;
+  quantity = page.quantity;
+  // does not hold the card past the time the price tiers have
+  const stepsPromise = quantity?.tiers.length ? fetchQuantitySteps(shop, id, Math.min(STEPS_BUDGET_MS, benefitsDeadline - Date.now())) : Promise.resolve([]);
+  const { price, rating, ratingCount, condition, availability } = page;
+  let image = page.image;
+
+  const claimedUrl = page.url && httpsUrlOn(page.url, `alza.${shop.tld}`);
   // The link to Hlídač shopů is built from this, and it does not know Alza's language prefixes (alza.cz/EN/...).
   const canonicalUrl = claimedUrl ? (() => { const c = new URL(claimedUrl); c.pathname = withoutLanguagePrefix(c.pathname); return c.toString(); })() : `https://${shop.host}${path}`;
   if (image && !httpsUrlOn(image, "alza.cz") && !httpsUrlOn(image, `alza.${shop.tld}`)) image = null;
@@ -983,7 +1112,7 @@ export async function fetchProduct(
 
   return {
     id,
-    name: decodeEntities(String(p.name ?? slugTitle(path))),
+    name: decodeEntities(page.name ?? slugTitle(path)),
     price,
     priceText: price === null ? null : formatMoney(shop, price),
     availability,
@@ -992,8 +1121,8 @@ export async function fetchProduct(
     rating,
     ratingCount,
     ...(quantity ? { quantity } : {}),
-    brand: p.brand?.name ? String(p.brand.name) : null,
-    ...(cleanDescription(p.description) ? { description: cleanDescription(p.description)! } : {}),
+    brand: page.brand,
+    ...(cleanDescription(page.description) ? { description: cleanDescription(page.description)! } : {}),
     image,
     canonicalUrl,
     benefits: decorate(benefits),
