@@ -77,6 +77,7 @@ globalThis.fetch = async () => new Response(readFileSync(${JSON.stringify(listin
       WARMUP_IDS: "",
       IP_RANGES_REFRESH: "0",
       SIDECAR_DISABLED: "1",
+      EXA_FREE_DAILY_MAX: "0",
       CF_WORKERS: "https://stub.invalid|token",
     },
     stdio: ["ignore", "pipe", "inherit"],

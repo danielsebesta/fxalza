@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 // the settings are read when the modules load, so they are set before the import
-Object.assign(process.env, { SIDECAR_DISABLED: "1", CF_WORKERS: "", EXA_KEY: "first-key, second-key", EXA_DAILY_MAX: "3", PAID_DAILY_MAX: "0" });
+Object.assign(process.env, { SIDECAR_DISABLED: "1", EXA_FREE_DAILY_MAX: "0", CF_WORKERS: "", EXA_KEY: "first-key, second-key", EXA_DAILY_MAX: "3", PAID_DAILY_MAX: "0" });
 for (const key of ["BRIGHTDATA_KEY", "SCRAPEDO_TOKEN", "FIRECRAWL_KEY", "BROWSERBASE_API_KEY"]) delete process.env[key];
 const { fetchUrl } = await import("../src/fetcher.ts");
 

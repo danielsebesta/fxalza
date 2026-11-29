@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { Provider } from "../src/fetcher.ts";
 
 // the settings are read when the modules load, so they are set before the import
-Object.assign(process.env, { SIDECAR_DISABLED: "1", CF_WORKERS: "", EXA_KEY: "test-key", EXA_DAILY_MAX: "20", PAID_DAILY_MAX: "0", FETCH_COOLDOWN_MS: "150" });
+Object.assign(process.env, { SIDECAR_DISABLED: "1", EXA_FREE_DAILY_MAX: "0", CF_WORKERS: "", EXA_KEY: "test-key", EXA_DAILY_MAX: "20", PAID_DAILY_MAX: "0", FETCH_COOLDOWN_MS: "150" });
 for (const key of ["BRIGHTDATA_KEY", "SCRAPEDO_TOKEN", "FIRECRAWL_KEY", "BROWSERBASE_API_KEY"]) delete process.env[key];
 const { fetchUrl, fetchWith } = await import("../src/fetcher.ts");
 

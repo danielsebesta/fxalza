@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { BenefitEntry } from "../src/alza.ts";
 
 // the settings are read when the modules load, so they are set before the import
-Object.assign(process.env, { SIDECAR_DISABLED: "1", CF_WORKERS: "https://worker.invalid|test", BENEFITS_BUDGET_MS: "300", HISTORY: "0" });
+Object.assign(process.env, { SIDECAR_DISABLED: "1", EXA_FREE_DAILY_MAX: "0", CF_WORKERS: "https://worker.invalid|test", BENEFITS_BUDGET_MS: "300", HISTORY: "0" });
 for (const key of ["BRIGHTDATA_KEY", "SCRAPEDO_TOKEN", "FIRECRAWL_KEY", "BROWSERBASE_API_KEY"]) delete process.env[key];
 const { fetchProduct } = await import("../src/alza.ts");
 

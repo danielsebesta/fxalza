@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { track } from "./analytics.ts";
 import { browserbaseEnabled, browserbaseRun, stopBrowserbase } from "./browserbase.ts";
 import { OverloadedError, Sidecar, type SidecarStats } from "./sidecar.ts";
@@ -160,8 +162,8 @@ class KeyPool {
   }
 }
 
-// The provider could not get this one address, which says nothing against the provider.
-class AddressError extends Error {}
+// A failure that says nothing against the provider: this one address, or too many requests of our own at once.
+class BlamelessError extends Error {}
 
 class KeyError extends Error {
   status: number;
@@ -178,8 +180,37 @@ const firecrawl = new KeyPool("firecrawl", process.env.FIRECRAWL_KEY);
 const exa = new KeyPool("exa", process.env.EXA_KEY);
 // Exa gives 10 dollars of credit a month and takes a tenth of a cent for a page, so this many a day for each key last the whole month.
 const EXA_DAILY_MAX = Number(process.env.EXA_DAILY_MAX || 320) * exa.size;
+// Pages a day asked of Exa without a key, 0 turns that off.
+const EXA_FREE_DAILY_MAX = Number(process.env.EXA_FREE_DAILY_MAX || 1000);
 // Exa hands over the text of a page, not the page: what is JSON comes through as it is, HTML does not.
 const ALZA_JSON = /^https:\/\/(?:webapi|www)\.alza\.(?:cz|sk|hu|de|at)\/api\/(?:commodity|router\/legacy\/catalog\/product)\//;
+
+// Without a key Exa lets three requests a second through and answers the rest 429, and one card needs about eight. So they go
+// out three at a time, and one that would have to wait too long is given up at once, for the next provider to take.
+const FREE_BURST = 3;
+const FREE_WINDOW_MS = 1100;
+const FREE_MAX_WAIT_MS = 4000;
+const freeStarts: number[] = [];
+
+async function freeTurn(signal: AbortSignal): Promise<void> {
+  const now = Date.now();
+  const at = freeStarts.length < FREE_BURST ? now : Math.max(now, freeStarts[0]! + FREE_WINDOW_MS);
+  if (at - now > FREE_MAX_WAIT_MS) throw new BlamelessError("too many requests waiting");
+  freeStarts.push(at);
+  if (freeStarts.length > FREE_BURST) freeStarts.shift();
+  if (at > now) await delay(at - now, undefined, { signal });
+}
+
+// The text of an answer that has to be JSON, which a block page or a cut off one is not.
+function jsonBody(text: string): string {
+  const body = text.trim();
+  try {
+    JSON.parse(body);
+  } catch {
+    throw new Error("the answer is not JSON");
+  }
+  return body;
+}
 
 export function stopSidecar(): void {
   sidecar.stop();
@@ -298,18 +329,53 @@ const providers: Provider[] = [
         if (!res.ok) throw new KeyError(`exa HTTP ${res.status}`, res.status);
         const j = JSON.parse(raw) as { results?: { text?: string }[]; statuses?: { status?: string; source?: string; error?: { tag?: string; httpStatusCode?: number } }[] };
         const state = j.statuses?.[0];
-        if (state?.error?.httpStatusCode === 404) throw new AddressError("exa: not found");
-        if (state?.status !== "success") throw new Error(`exa: ${state?.error?.tag ?? "no result"}`);
+        if (state?.error?.httpStatusCode === 404) throw new BlamelessError("not found");
+        if (state?.status !== "success") throw new Error(state?.error?.tag ?? "no result");
         // when the live fetch fails Exa may hand over an older copy, and an old price is worse than none
-        if (state.source !== "crawled") throw new Error(`exa: not fetched live (${state.source ?? "source unknown"})`);
-        const body = (j.results?.[0]?.text ?? "").trim();
-        try {
-          JSON.parse(body);
-        } catch {
-          throw new Error("exa: the answer is not JSON");
-        }
-        return { status: 200, body };
+        if (state.source !== "crawled") throw new Error(`not fetched live (${state.source ?? "source unknown"})`);
+        return { status: 200, body: jsonBody(j.results?.[0]?.text ?? "") };
       }, signal),
+  },
+  {
+    // Exa without a key, through the MCP server it offers for trying: free, at three requests a second and with no daily limit
+    // stated. It comes right after the keys, so it is what is left when they are missing, rejected, out of their budget or failing.
+    name: "exa-free",
+    first: true,
+    dailyMax: EXA_FREE_DAILY_MAX,
+    patience: 3,
+    enabled: () => EXA_FREE_DAILY_MAX > 0,
+    supports: (url) => ALZA_JSON.test(url),
+    async run(url, _opts, timeoutMs, signal) {
+      // its fetch cannot be told to go live, so the address gets a parameter no older copy can be filed under, which Alza ignores
+      const unseen = `${url}${url.includes("?") ? "&" : "?"}fx=${randomUUID().slice(0, 8)}`;
+      const ask = async (): Promise<Response> => {
+        await freeTurn(signal);
+        return fetch("https://mcp.exa.ai/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_fetch_exa", arguments: { urls: [unseen], maxCharacters: 400_000 } } }),
+          signal: paidSignal(timeoutMs, signal),
+        });
+      };
+      let res = await ask();
+      // the limit may be shared with others behind the same address, so one refusal for it is tried again
+      if (res.status === 429) {
+        await res.body?.cancel().catch(() => {});
+        res = await ask();
+      }
+      const raw = await readBodyCapped(res);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      // the answer comes as one server-sent event
+      const message = JSON.parse(/^data: ([^\r\n]*)/m.exec(raw)?.[1] ?? raw) as { result?: { isError?: boolean; content?: { text?: string }[] }; error?: { message?: string } };
+      const text = message.result?.content?.[0]?.text ?? "";
+      if (!message.result || message.result.isError) {
+        if (text.includes("CRAWL_NOT_FOUND")) throw new BlamelessError("not found");
+        const why = /CRAWL_\w+/.exec(text)?.[0] ?? (message.error?.message || text || "no result").slice(0, 120);
+        throw new Error(why);
+      }
+      // a title and the address come before the content
+      return { status: 200, body: jsonBody(text.slice(text.indexOf("\n\n") + 2)) };
+    },
   },
   {
     name: "brightdata",
@@ -451,7 +517,7 @@ async function attempt(p: Provider, url: string, opts: FetchOpts, timeoutMs: num
     if (e instanceof OverloadedError) return { overloaded: e };
     // another provider won the race and this request was told to stop: nothing is wrong with the provider
     if (signal.aborted) return {};
-    blameless = e instanceof AddressError;
+    blameless = e instanceof BlamelessError;
     outcome = { error: `${p.name}: ${e instanceof Error ? e.message : e}` };
   }
   track({ url: "/upstream", name: "upstream", data: { provider: p.name, ok: false, status, ms: Date.now() - started, paid } });
