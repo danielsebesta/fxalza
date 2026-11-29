@@ -60,8 +60,7 @@ socks.listen(0, "127.0.0.1");
 await Promise.all([once(service, "listening"), once(socks, "listening")]);
 
 // the settings are read when the module loads, so they are set before the import
-Object.assign(process.env, { ALZA_PROXY_URL: `socks5h://127.0.0.1:${(socks.address() as net.AddressInfo).port}`, API_PROXY_TIMEOUT_MS: "200" });
-delete process.env.API_PROXY;
+Object.assign(process.env, { ALZA_PROXY_URL: `socks5h://127.0.0.1:${(socks.address() as net.AddressInfo).port}`, API_PROXY: "1", API_PROXY_TIMEOUT_MS: "200" });
 const { apiFetch, tunnelSkipped } = await import("../src/proxy.ts");
 
 const direct: string[] = [];

@@ -1,7 +1,8 @@
-// The application's own calls to other services go through the SOCKS5 tunnel of the sidecar (ALZA_PROXY_URL, set by .wp/start.sh),
-// so they leave from the address of the tunnel and not from the server's. Node's fetch cannot use SOCKS, so the tunnel is opened
-// here. When it does not open, nothing has been sent yet: the call goes out directly instead and that host skips the tunnel for a
-// while. API_PROXY=0 turns all of this off, the sidecar keeps its proxy.
+// With API_PROXY=1 the application's own calls to other services go through the SOCKS5 tunnel of the sidecar (ALZA_PROXY_URL,
+// set by .wp/start.sh), so they leave from the address of the tunnel and not from the server's. Node's fetch cannot use SOCKS, so
+// the tunnel is opened here. When it does not open, nothing has been sent yet: the call goes out directly instead and that host
+// skips the tunnel for a while. A call that gets no answer after the tunnel has opened is not repeated, and some did not get one
+// behind wireproxy, which is why this is off unless asked for. The sidecar uses its proxy either way.
 import { once } from "node:events";
 import http from "node:http";
 import https from "node:https";
@@ -21,7 +22,7 @@ const LOCAL_HOST = /^(?:localhost|[^.:]+|127\..*|10\..*|192\.168\..*|172\.(?:1[6
 
 // Only a SOCKS5 proxy without a password, which is what the tunnel is.
 function readProxy(): { host: string; port: number } | null {
-  if (process.env.API_PROXY === "0") return null;
+  if (process.env.API_PROXY !== "1") return null;
   const m = /^socks5h?:\/\/([^@/:]+):(\d{1,5})\/?$/i.exec((process.env.ALZA_PROXY_URL ?? "").trim());
   return m ? { host: m[1]!, port: Number(m[2]) } : null;
 }
