@@ -61,7 +61,10 @@ function unsupportedHtml(shop: Shop, tld: string, target: string): string {
 </html>`;
 }
 
-const EMBED_DEADLINE_MS = Number(process.env.EMBED_DEADLINE_MS ?? 5000);
+// Discord gives a link about 10 s, the images included, and shows no card at all when they are late. Measured on 29 November
+// 2026 from the arrival of the page request: page and image sent within 9.3 s showed, 9.8 s did not, around 9.5 s it went either
+// way. The rest after this deadline is for the way there and back and for the picture.
+const EMBED_DEADLINE_MS = Number(process.env.EMBED_DEADLINE_MS ?? 8000);
 // A listing or a bare slug has no cached copy to fall back on, so it may take longer than an embed, but not for ever: the lookup
 // goes on in the background and its result is kept for the next crawl.
 const PAGE_DEADLINE_MS = Number(process.env.PAGE_DEADLINE_MS ?? 12_000);

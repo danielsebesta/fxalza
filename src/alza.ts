@@ -72,9 +72,9 @@ export interface ProductData {
 }
 
 const BENEFITS_ENABLED = process.env.BENEFITS !== "0";
-// How long the card waits for the price tiers, counted from the start of the product fetch. Discord gives a link about five
-// seconds (EMBED_DEADLINE_MS in the server), so the tiers get most of it and the rest is left for the page and the card.
-const BENEFITS_BUDGET_MS = Number(process.env.BENEFITS_BUDGET_MS ?? 4500);
+// How long the card waits for the price tiers, counted from the start of the product fetch. It has to end before the server
+// answers (EMBED_DEADLINE_MS), so that the card is built from what is in rather than left out.
+const BENEFITS_BUDGET_MS = Number(process.env.BENEFITS_BUDGET_MS ?? 7500);
 
 export interface TierDef {
   name: string;
