@@ -30,6 +30,14 @@ export interface Provider {
   free?: boolean;
   // true while a new request would have to queue behind others
   busy?: () => boolean;
+  // false for an address this provider cannot read; left out means every address
+  supports?: (url: string) => boolean;
+  // asked before the other paid providers
+  first?: boolean;
+  // a daily budget of its own, outside the one the other paid providers share
+  dailyMax?: number;
+  // how many failures in a row a paid provider is allowed before it is left out for a while, one when not set
+  patience?: number;
   // signal fires when another provider already answered, so a hedged request that lost can let go of its connection
   run: (url: string, opts: FetchOpts, timeoutMs: number, signal: AbortSignal) => Promise<{ status: number; body: string }>;
 }
@@ -44,16 +52,16 @@ const SIDECAR_AFTER_MS = Number(process.env.FETCH_SIDECAR_AFTER_MS ?? 400);
 // A worker that Alza keeps refusing is left out twice as long every time it comes back and is refused again, up to this.
 const WORKER_BLOCK_MAX_MS = Number(process.env.WORKER_BLOCK_MAX_MS ?? 5 * 60_000);
 const PAID_DAILY_MAX = Number(process.env.PAID_DAILY_MAX ?? 300);
-let paidDay = "";
-let paidUsed = 0;
+const spent = new Map<string, { day: string; used: number }>();
 
-function paidBudgetLeft(): boolean {
+// Counts one request against the daily budget of a pool, false when that has none left.
+function spend(pool: string, max: number): boolean {
   const day = new Date().toISOString().slice(0, 10);
-  if (day !== paidDay) {
-    paidDay = day;
-    paidUsed = 0;
-  }
-  return paidUsed < PAID_DAILY_MAX;
+  const have = spent.get(pool);
+  const used = have?.day === day ? have.used : 0;
+  if (used >= max) return false;
+  spent.set(pool, { day, used: used + 1 });
+  return true;
 }
 const sidecar = new Sidecar();
 
@@ -97,6 +105,10 @@ class KeyPool {
   constructor(name: string, raw: string | undefined) {
     this.name = name;
     this.keys = [...new Set((raw ?? "").split(/[\s,;]+/).filter(Boolean))];
+  }
+
+  get size(): number {
+    return this.keys.length;
   }
 
   available(): boolean {
@@ -148,6 +160,9 @@ class KeyPool {
   }
 }
 
+// The provider could not get this one address, which says nothing against the provider.
+class AddressError extends Error {}
+
 class KeyError extends Error {
   status: number;
 
@@ -160,6 +175,11 @@ class KeyError extends Error {
 const brightdata = new KeyPool("brightdata", process.env.BRIGHTDATA_KEY);
 const scrapedo = new KeyPool("scrape.do", process.env.SCRAPEDO_TOKEN);
 const firecrawl = new KeyPool("firecrawl", process.env.FIRECRAWL_KEY);
+const exa = new KeyPool("exa", process.env.EXA_KEY);
+// Exa gives 10 dollars of credit a month and takes a tenth of a cent for a page, so this many a day for each key last the whole month.
+const EXA_DAILY_MAX = Number(process.env.EXA_DAILY_MAX || 320) * exa.size;
+// Exa hands over the text of a page, not the page: what is JSON comes through as it is, HTML does not.
+const ALZA_JSON = /^https:\/\/(?:webapi|www)\.alza\.(?:cz|sk|hu|de|at)\/api\/(?:commodity|router\/legacy\/catalog\/product)\//;
 
 export function stopSidecar(): void {
   sidecar.stop();
@@ -209,7 +229,7 @@ export function keepWorkersWarm(): void {
   setInterval(ping, WORKER_WARM_MS).unref();
 }
 
-const sidecarBlocked = (): boolean => sidecarBlockedUntil > Date.now() && (cfWorkers.length > 0 || firecrawl.available());
+const sidecarBlocked = (): boolean => sidecarBlockedUntil > Date.now() && (cfWorkers.length > 0 || firecrawl.available() || exa.available());
 
 const providers: Provider[] = [
   {
@@ -258,6 +278,39 @@ const providers: Provider[] = [
       },
     }),
   ),
+  {
+    name: "exa",
+    first: true,
+    dailyMax: EXA_DAILY_MAX,
+    patience: 3,
+    enabled: () => exa.available(),
+    supports: (url) => ALZA_JSON.test(url),
+    run: (url, _opts, timeoutMs, signal) =>
+      exa.run(async (key) => {
+        const res = await fetch("https://api.exa.ai/contents", {
+          method: "POST",
+          headers: { "x-api-key": key, "Content-Type": "application/json" },
+          // maxAgeHours 0 asks for a live fetch
+          body: JSON.stringify({ urls: [url], text: { maxCharacters: 400_000 }, maxAgeHours: 0 }),
+          signal: paidSignal(timeoutMs, signal),
+        });
+        const raw = await readBodyCapped(res);
+        if (!res.ok) throw new KeyError(`exa HTTP ${res.status}`, res.status);
+        const j = JSON.parse(raw) as { results?: { text?: string }[]; statuses?: { status?: string; source?: string; error?: { tag?: string; httpStatusCode?: number } }[] };
+        const state = j.statuses?.[0];
+        if (state?.error?.httpStatusCode === 404) throw new AddressError("exa: not found");
+        if (state?.status !== "success") throw new Error(`exa: ${state?.error?.tag ?? "no result"}`);
+        // when the live fetch fails Exa may hand over an older copy, and an old price is worse than none
+        if (state.source !== "crawled") throw new Error(`exa: not fetched live (${state.source ?? "source unknown"})`);
+        const body = (j.results?.[0]?.text ?? "").trim();
+        try {
+          JSON.parse(body);
+        } catch {
+          throw new Error("exa: the answer is not JSON");
+        }
+        return { status: 200, body };
+      }, signal),
+  },
   {
     name: "brightdata",
     enabled: () => brightdata.available(),
@@ -341,7 +394,7 @@ function answered(name: string, paid: boolean): void {
 function failed(p: Provider, status: number, paid: boolean): void {
   const streak = (failStreak.get(p.name) ?? 0) + 1;
   failStreak.set(p.name, streak);
-  if (!paid && streak < SIDECAR_STREAK) return;
+  if (streak < (paid ? (p.patience ?? 1) : SIDECAR_STREAK)) return;
   const until = downUntil.get(p.name) ?? 0;
   let ms = paid ? COOLDOWN_MS : SIDECAR_COOLDOWN_MS;
   if (p.free && status === 403) {
@@ -370,16 +423,17 @@ function runnable(p: Provider): boolean {
 async function attempt(p: Provider, url: string, opts: FetchOpts, timeoutMs: number, signal: AbortSignal): Promise<Attempt> {
   const paid = p.name !== "sidecar" && !p.free;
   if (paid) {
-    if (!paidBudgetLeft()) {
+    const max = p.dailyMax ?? PAID_DAILY_MAX;
+    if (!spend(p.dailyMax === undefined ? "paid" : p.name, max)) {
       track({ url: "/upstream", name: "paid_budget_exhausted", data: { provider: p.name } });
-      return { error: `${p.name}: daily budget of ${PAID_DAILY_MAX} paid requests used up` };
+      return { error: `${p.name}: daily budget of ${max} paid requests used up` };
     }
-    paidUsed++;
   }
   const t = paid ? Math.max(timeoutMs, PAID_MIN_TIMEOUT_MS) : timeoutMs;
   const started = Date.now();
   let status = 0;
   let outcome: Attempt;
+  let blameless = false;
   try {
     const r = await p.run(url, opts, t, signal);
     status = r.status;
@@ -397,11 +451,12 @@ async function attempt(p: Provider, url: string, opts: FetchOpts, timeoutMs: num
     if (e instanceof OverloadedError) return { overloaded: e };
     // another provider won the race and this request was told to stop: nothing is wrong with the provider
     if (signal.aborted) return {};
+    blameless = e instanceof AddressError;
     outcome = { error: `${p.name}: ${e instanceof Error ? e.message : e}` };
   }
   track({ url: "/upstream", name: "upstream", data: { provider: p.name, ok: false, status, ms: Date.now() - started, paid } });
   if (outcome.hollow) answered(p.name, paid);
-  else if (!opts.optional) failed(p, status, paid);
+  else if (!opts.optional && !blameless) failed(p, status, paid);
   console.warn(`[fetch] ${p.name} failed for ${url} (${outcome.error}), trying next`);
   return outcome;
 }
@@ -438,7 +493,8 @@ export async function fetchWith(list: Provider[], url: string, opts: FetchOpts =
   const isPaid = (p: Provider): boolean => !p.free && p.name !== "sidecar";
 
   const ranked = list
-    .map((p, i) => ({ p, rank: p.free ? -3 + i / 100 : p.name === "sidecar" ? -2 : p.name === "firecrawl" && sidecarBlocked() ? -1.5 : (opts.prefer?.indexOf(p.name) ?? -1) >= 0 ? -1 : i }))
+    .filter((p) => p.supports?.(url) ?? true)
+    .map((p, i) => ({ p, rank: p.free ? -3 + i / 100 : p.name === "sidecar" ? -2 : p.first ? -1.75 : p.name === "firecrawl" && sidecarBlocked() ? -1.5 : (opts.prefer?.indexOf(p.name) ?? -1) >= 0 ? -1 : i }))
     .sort((a, b) => a.rank - b.rank || (opts.prefer?.indexOf(a.p.name) ?? 0) - (opts.prefer?.indexOf(b.p.name) ?? 0))
     .map((x) => x.p);
   // paid providers that are cooling down stay out, the free ones and the sidecar move to the end of the line
