@@ -214,6 +214,7 @@ export async function fetchTier(id: string, tier: TierDef, shop: Shop = CZ): Pro
       workerStaggerMs: 400,
       prefer: ["firecrawl"],
       country: shop.country,
+      valid: (body) => findPricingNode(JSON.parse(body)) !== null,
     });
   } catch {
     return null;
@@ -681,7 +682,7 @@ function availabilityLabel(t: ReturnType<typeof texts>, key: string): string | n
   return Object.hasOwn(t.availability, key) ? t.availability[key]! : null;
 }
 
-async function getHtml(shop: Shop, path: string): Promise<string> {
+async function getHtml(shop: Shop, path: string, valid?: (html: string) => boolean): Promise<string> {
   const res = await fetchUrl(`https://${shop.host}${path}`, {
     headers: {
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -689,6 +690,7 @@ async function getHtml(shop: Shop, path: string): Promise<string> {
     },
     timeoutMs: 25000,
     country: shop.country,
+    ...(valid ? { valid } : {}),
   });
   if (res.status !== 200) throw new UpstreamError(res.status, `alza responded HTTP ${res.status} (via ${res.via})`);
   return res.body;
@@ -728,6 +730,8 @@ function extractProductJsonLd(html: string): any | null {
   return null;
 }
 
+const hasProductData = (html: string): boolean => extractProductJsonLd(html) !== null;
+
 // A page that parses to nothing is kept (the newest few) under data/debug, so its real markup can be looked at.
 function dumpUnparsed(kind: string, pathname: string, html: string): void {
   const count = (needle: string): number => html.split(needle).length - 1;
@@ -750,7 +754,7 @@ const KOD_PARALLEL = 4;
 
 // /kod/<one code> redirects to that product's page, so a listing can also be put together from one request per code.
 async function fetchKodItem(code: string): Promise<KodItem | null> {
-  const html = await getHtml(CZ, `/kod/${code}`);
+  const html = await getHtml(CZ, `/kod/${code}`, hasProductData);
   const p = extractProductJsonLd(html);
   if (!p) return null;
   const offers = Array.isArray(p.offers) ? p.offers[0] : p.offers;
@@ -796,7 +800,7 @@ async function fetchKodByCodes(codes: string[]): Promise<KodList | null> {
 }
 
 export async function fetchKodList(pathname: string, requested: number): Promise<KodList | null> {
-  const html = await getHtml(CZ, pathname);
+  const html = await getHtml(CZ, pathname, (page) => parseKodList(page, requested) !== null);
   const list = parseKodList(html, requested);
   if (list) return list;
   dumpUnparsed("kod", pathname, html);
@@ -907,7 +911,7 @@ export async function fetchProduct(
   // neither of these two rejects, so they are safe to leave behind when the page below fails
   const historyPromise = fetchPriceHistory(shop, id);
 
-  const html = await getHtml(shop, path);
+  const html = await getHtml(shop, path, hasProductData);
   blackFriday = blackFridayEntry(html, shop);
   quantity = parseQuantityDiscount(html, shop);
   // does not hold the card past the time the price tiers have

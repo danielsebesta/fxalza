@@ -18,6 +18,9 @@ export interface FetchOpts {
   workerStaggerMs?: number;
   // A side line the answer can do without: no paid provider is asked, and a failure does not count against the providers the page needs.
   optional?: boolean;
+  // Tells whether a 200 carries what the caller came for. One that does not makes the next free provider and the sidecar try, never
+  // a paid one, and is not held against whoever sent it; when none does better it is returned all the same.
+  valid?: (body: string) => boolean;
 }
 
 export interface Provider {
@@ -25,6 +28,8 @@ export interface Provider {
   enabled: () => boolean;
   // costs nothing per request, so it is not counted against the paid budget and is not left out for long after a failure
   free?: boolean;
+  // true while a new request would have to queue behind others
+  busy?: () => boolean;
   // signal fires when another provider already answered, so a hedged request that lost can let go of its connection
   run: (url: string, opts: FetchOpts, timeoutMs: number, signal: AbortSignal) => Promise<{ status: number; body: string }>;
 }
@@ -33,6 +38,11 @@ const COOLDOWN_MS = Number(process.env.FETCH_COOLDOWN_MS ?? 60_000);
 const SIDECAR_COOLDOWN_MS = Number(process.env.SIDECAR_COOLDOWN_MS ?? 10_000);
 const PAID_MIN_TIMEOUT_MS = 20_000;
 const HEDGE_MS = Number(process.env.FETCH_HEDGE_MS ?? 2500);
+// How long our workers have before the sidecar is asked too; they usually answer well within it. It starts at once when all of them
+// have failed, and waits for the whole hedge delay instead while it has no idle process.
+const SIDECAR_AFTER_MS = Number(process.env.FETCH_SIDECAR_AFTER_MS ?? 400);
+// A worker that Alza keeps refusing is left out twice as long every time it comes back and is refused again, up to this.
+const WORKER_BLOCK_MAX_MS = Number(process.env.WORKER_BLOCK_MAX_MS ?? 5 * 60_000);
 const PAID_DAILY_MAX = Number(process.env.PAID_DAILY_MAX ?? 300);
 let paidDay = "";
 let paidUsed = 0;
@@ -205,6 +215,10 @@ const providers: Provider[] = [
   {
     name: "sidecar",
     enabled: () => process.env.SIDECAR_DISABLED !== "1",
+    busy: () => {
+      const s = sidecar.stats();
+      return s.pending >= s.workers;
+    },
     async run(url, opts, timeoutMs) {
       let res = await sidecar.request(url, { headers: opts.headers, timeoutMs });
       if (!res.error && res.status === 403 && sidecarBlockMs === 0 && !opts.optional) {
@@ -299,6 +313,7 @@ const providers: Provider[] = [
 const downUntil = new Map<string, number>();
 const failStreak = new Map<string, number>();
 const SIDECAR_STREAK = Number(process.env.SIDECAR_FAIL_STREAK ?? 3);
+const workerBlockMs = new Map<string, number>();
 
 function usable(status: number, body: string): boolean {
   if (status === 401 || status === 402 || status === 403 || status === 429 || status >= 500) return false;
@@ -306,9 +321,44 @@ function usable(status: number, body: string): boolean {
   return true;
 }
 
+function expected(status: number, body: string, valid: FetchOpts["valid"]): boolean {
+  if (status !== 200 || !valid) return true;
+  try {
+    return valid(body);
+  } catch {
+    return false;
+  }
+}
+
+// An answer puts a worker or the sidecar back in the line; the cooldown of a paid provider runs its course.
+function answered(name: string, paid: boolean): void {
+  failStreak.delete(name);
+  workerBlockMs.delete(name);
+  if (!paid) downUntil.delete(name);
+}
+
+// A failure of a provider that is already left out (asked as a last resort, or one of several requests in flight) never shortens that.
+function failed(p: Provider, status: number, paid: boolean): void {
+  const streak = (failStreak.get(p.name) ?? 0) + 1;
+  failStreak.set(p.name, streak);
+  if (!paid && streak < SIDECAR_STREAK) return;
+  const until = downUntil.get(p.name) ?? 0;
+  let ms = paid ? COOLDOWN_MS : SIDECAR_COOLDOWN_MS;
+  if (p.free && status === 403) {
+    if (until > Date.now()) return;
+    const before = workerBlockMs.get(p.name);
+    ms = Math.min(before ? before * 2 : ms, WORKER_BLOCK_MAX_MS);
+    workerBlockMs.set(p.name, ms);
+    console.warn(`[fetch] ${p.name} keeps getting 403, left out for ${ms / 1000}s`);
+  }
+  downUntil.set(p.name, Math.max(until, Date.now() + ms));
+}
+
 interface Attempt {
   result?: FetchResult;
   last?: FetchResult;
+  // a 200 without what the caller came for
+  hollow?: boolean;
   error?: string;
   overloaded?: OverloadedError;
 }
@@ -333,13 +383,16 @@ async function attempt(p: Provider, url: string, opts: FetchOpts, timeoutMs: num
   try {
     const r = await p.run(url, opts, t, signal);
     status = r.status;
-    if (usable(r.status, r.body)) {
+    const ok = usable(r.status, r.body);
+    if (ok && expected(r.status, r.body, opts.valid)) {
       track({ url: "/upstream", name: "upstream", data: { provider: p.name, ok: true, status, ms: Date.now() - started, paid } });
       console.log(`[fetch] ${p.name} ${r.status} ${Date.now() - started}ms ${new URL(url).pathname}${new URL(url).search}`);
-      failStreak.set(p.name, 0);
+      answered(p.name, paid);
       return { result: { ...r, via: p.name } };
     }
-    outcome = { last: { ...r, via: p.name }, error: `${p.name}: HTTP ${r.status}` };
+    outcome = ok
+      ? { last: { ...r, via: p.name }, hollow: true, error: `${p.name}: HTTP ${r.status} without the expected content` }
+      : { last: { ...r, via: p.name }, error: `${p.name}: HTTP ${r.status}` };
   } catch (e) {
     if (e instanceof OverloadedError) return { overloaded: e };
     // another provider won the race and this request was told to stop: nothing is wrong with the provider
@@ -347,42 +400,79 @@ async function attempt(p: Provider, url: string, opts: FetchOpts, timeoutMs: num
     outcome = { error: `${p.name}: ${e instanceof Error ? e.message : e}` };
   }
   track({ url: "/upstream", name: "upstream", data: { provider: p.name, ok: false, status, ms: Date.now() - started, paid } });
-  if (!opts.optional) {
-    const streak = (failStreak.get(p.name) ?? 0) + 1;
-    failStreak.set(p.name, streak);
-    if (paid || streak >= SIDECAR_STREAK) {
-      downUntil.set(p.name, Date.now() + (paid ? COOLDOWN_MS : SIDECAR_COOLDOWN_MS));
-    }
-  }
+  if (outcome.hollow) answered(p.name, paid);
+  else if (!opts.optional) failed(p, status, paid);
   console.warn(`[fetch] ${p.name} failed for ${url} (${outcome.error}), trying next`);
   return outcome;
 }
 
-// The free providers go first, our own workers all at once (the first usable answer wins), then the sidecar, which is waited for alone. Paid
-// providers follow in order, but when one has not answered after hedgeMs the next one starts alongside it and the first usable
-// answer wins, so one slow provider does not eat the whole deadline of an embed.
+// Resolves with the first of the promises, or after ms.
+async function within(ms: number, ...promises: Promise<unknown>[]): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([...promises, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  clearTimeout(timer);
+}
+
+// The free providers go first, our own workers all at once (the first usable answer wins). The sidecar follows after a short head
+// start of theirs, or as soon as they have all failed, and is waited for alone. Paid providers follow in order, but when one has not
+// answered after hedgeMs the next one starts alongside it and the first usable answer wins, so one slow provider does not eat the
+// whole deadline of an embed. A worker or the sidecar that is being left out is still asked when everything before it has failed.
 // The ones still running when a winner is in are aborted, so a lost race does not keep a connection (and a paid request) open.
 export async function fetchWith(list: Provider[], url: string, opts: FetchOpts = {}, hedgeMs = HEDGE_MS): Promise<FetchResult> {
   const timeoutMs = opts.timeoutMs ?? 25_000;
   const errors: string[] = [];
   let last: FetchResult | null = null;
+  let hollow = false;
   let winner: FetchResult | null = null;
   let overloaded: OverloadedError | null = null;
   const pending = new Set<Promise<void>>();
+  const freePending = new Set<Promise<void>>();
+  let freeStarted = 0;
   // lets a worker that answers end the wait on a slower provider (the sidecar is waited for alone)
   let onWin: () => void = () => {};
   const won = new Promise<void>((resolve) => (onWin = resolve));
   const running = new Map<Promise<void>, AbortController>();
+  const freeDone = async (): Promise<void> => {
+    while (!winner && freePending.size > 0) await Promise.race([...freePending, won]);
+  };
+  const isPaid = (p: Provider): boolean => !p.free && p.name !== "sidecar";
 
-  const order = list
+  const ranked = list
     .map((p, i) => ({ p, rank: p.free ? -3 + i / 100 : p.name === "sidecar" ? -2 : p.name === "firecrawl" && sidecarBlocked() ? -1.5 : (opts.prefer?.indexOf(p.name) ?? -1) >= 0 ? -1 : i }))
     .sort((a, b) => a.rank - b.rank || (opts.prefer?.indexOf(a.p.name) ?? 0) - (opts.prefer?.indexOf(b.p.name) ?? 0))
     .map((x) => x.p);
+  // paid providers that are cooling down stay out, the free ones and the sidecar move to the end of the line
+  const lastResort = new Set(ranked.filter((p) => !isPaid(p) && !runnable(p)));
+  const order = [...ranked.filter((p) => !lastResort.has(p)), ...lastResort];
+  const available = (p: Provider): boolean =>
+    !(isPaid(p) && (opts.optional || hollow)) && (lastResort.has(p) ? !opts.optional && p.enabled() : runnable(p));
 
-  for (const [n, p] of order.entries()) {
+  // waits until it is the turn of `next`, `p` and its `job` being the ones started last
+  const turn = async (p: Provider, job: Promise<void>, next: Provider): Promise<void> => {
+    if (p.free && next.free) {
+      // our own workers cost nothing, so they all start together unless the caller can wait for the second one
+      if (opts.workerStaggerMs) await within(opts.workerStaggerMs, job, won);
+    } else if (p.free && next.name === "sidecar") {
+      const head = Math.min(SIDECAR_AFTER_MS, hedgeMs);
+      await within(head, freeDone(), won);
+      if (!winner && freePending.size > 0 && next.busy?.()) await within(hedgeMs - head, freeDone(), won);
+    } else if (p.name === "sidecar") {
+      await Promise.race([job, won]);
+      // a paid request does not start sooner just because the sidecar failed while a worker still has time to answer
+      if (isPaid(next) && freePending.size > 0) await within(Math.max(0, freeStarted + hedgeMs - Date.now()), freeDone(), won);
+    } else {
+      await within(hedgeMs, job, won);
+    }
+  };
+
+  let previous: { p: Provider; job: Promise<void> } | null = null;
+  for (const p of order) {
     if (winner || overloaded) break;
-    if (opts.optional && !p.free && p.name !== "sidecar") continue;
-    if (!runnable(p)) continue;
+    if (!available(p)) continue;
+    if (previous) await turn(previous.p, previous.job, p);
+    // the wait may have brought an answer, or taken this provider out
+    if (winner || overloaded) break;
+    if (!available(p)) continue;
     const controller = new AbortController();
     const job: Promise<void> = attempt(p, url, opts, timeoutMs, controller.signal)
       .then((a) => {
@@ -390,22 +480,24 @@ export async function fetchWith(list: Provider[], url: string, opts: FetchOpts =
           winner = a.result;
           onWin();
         }
-        if (a.last) last = a.last;
+        // a 200 that fell short is worth more to the caller than a refusal that came after it
+        if (a.last && (a.hollow || !hollow)) last = a.last;
+        if (a.hollow) hollow = true;
         if (a.error) errors.push(a.error);
         if (a.overloaded) overloaded = a.overloaded;
       })
       .finally(() => {
         pending.delete(job);
+        freePending.delete(job);
         running.delete(job);
       });
     pending.add(job);
+    if (p.free) {
+      freePending.add(job);
+      freeStarted = Date.now();
+    }
     running.set(job, controller);
-    // our own workers cost nothing, so they all start together and the first usable answer wins
-    if (p.free && order[n + 1]?.free && !opts.workerStaggerMs) continue;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const stagger = p.free && opts.workerStaggerMs && order[n + 1]?.free ? new Promise<void>((resolve) => (timer = setTimeout(resolve, opts.workerStaggerMs))) : p.name === "sidecar" ? new Promise<void>(() => {}) : new Promise<void>((resolve) => (timer = setTimeout(resolve, hedgeMs)));
-    await Promise.race([job, stagger, won]);
-    clearTimeout(timer);
+    previous = { p, job };
   }
   // an overloaded sidecar stops new work, but a worker still running may yet answer
   while (!winner && pending.size > 0) await Promise.race([...pending]);
@@ -414,7 +506,7 @@ export async function fetchWith(list: Provider[], url: string, opts: FetchOpts =
     for (const controller of running.values()) controller.abort(new Error("another provider answered first"));
     return winner;
   }
-  if (overloaded) throw overloaded;
+  if (overloaded && !hollow) throw overloaded;
   if (last) {
     const l: FetchResult = last;
     console.warn(`[fetch] no usable response, returning ${l.via} HTTP ${l.status} for ${new URL(url).pathname}${new URL(url).search}`);
