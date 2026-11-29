@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { blackFridayEntry, buildBenefits, computeTier, withBlackFriday, type BenefitEntry } from "../src/alza.ts";
-import { CZ } from "../src/shops.ts";
+import { CZ, SHOPS } from "../src/shops.ts";
 
 const BOX = `<div class="price-detail__price-box-wrapper js-price-detail__main-price-box-wrapper" data-testid="price-primary">
   <span class="ads-pb js-price-box ads-pb--black-friday ads-pb--basic ads-pb--big" data-slot="pb-wrapper">
@@ -23,6 +23,20 @@ test("the Black Friday price box gives the price, the crossed out price and the 
   assert.equal(e.price, 22990);
   assert.equal(e.percentShown, 22);
   assert.match(e.wasPriceText ?? "", /29\s?490/);
+});
+
+// the prices as the Slovak and Hungarian pages printed them on 29 November 2026
+test("the box is read where the currency stands behind the price", () => {
+  for (const [shop, price, was, amount, before] of [
+    [SHOPS.sk, "399,90 €", "849,90 €", 399.9, /849,90/],
+    [SHOPS.sk, "229 €", "264 €", 229, /264/],
+    [SHOPS.hu, "131 000 Ft", "180&nbsp;000 Ft", 131000, /180\s?000/],
+  ] as const) {
+    const e = blackFridayEntry(BOX.replace("22&nbsp;990,-", price).replace("29&nbsp;490,-", was), shop);
+    assert.ok(e, price);
+    assert.equal(e.price, amount);
+    assert.match(e.wasPriceText ?? "", before);
+  }
 });
 
 test("a page without the Black Friday box has no such entry", () => {

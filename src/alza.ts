@@ -848,12 +848,8 @@ function cleanDescription(raw: unknown): string | undefined {
 export function blackFridayEntry(html: string, shop: Shop): (BenefitEntry & { was?: number }) | null {
   const box = /<span[^>]*class="[^"]*\bads-pb--black-friday\b[^"]*"[\s\S]*?<\/div>/i.exec(html)?.[0];
   if (!box) return null;
-  const amount = (re: RegExp): number | null => {
-    const raw = re.exec(box)?.[1];
-    if (!raw) return null;
-    const n = Number(decodeEntities(raw).replace(/[\s ]/g, "").replace(/[,.][-–—]$/, "").replace(",", "."));
-    return Number.isFinite(n) && n > 0 ? n : null;
-  };
+  // the other shops print the currency behind the number
+  const amount = (re: RegExp): number | null => parsePriceText(re.exec(box)?.[1] ?? "");
   const price = amount(/js-price-box__primary-price__value[^>]*>([^<]+)</i);
   if (price === null) return null;
   const was = amount(/js-compare-price[^>]*>([^<]+)</i);
