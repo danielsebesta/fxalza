@@ -43,3 +43,14 @@ test("a B2B discount in the no-levy list is not a levy, whether the B2B list has
   assert.deepEqual(card({ ...lists, B2B: [44990, 1, 1, 48190] }, [44990, 1, 3, 48190]), ["B2B 44990"]);
   assert.deepEqual(card(lists, [44990, 1, 3, 48190]), []);
 });
+
+test("a code in the no-levy list goes on the line of the price without the levy (7929902)", () => {
+  const read = (name: string, price: string, coded: string): TierResult => {
+    const promoPrices = [{ primaryPrice: coded, priceType: 3, name: "Koupit s kódem ALZADNY20", discountCouponCode: "ALZADNY20" }];
+    const mainPriceTag = { primaryPrice: price, priceType: 4, priceGroupType: 0, comparePrice: "4 999,-" };
+    return { tier: name, ...computeTier({ mainPriceTag, promoPrices }, name !== "Gold") };
+  };
+  const byTier = new Map(["Basic", "Gold"].map((n) => [n, read(n, "4 819,-", "3 855,-")]));
+  const line = buildBenefits(byTier, undefined, levyOf(read("NoLevy", "4 517,-", "3 613,-"), byTier)).entries.find((e) => e.kind === "levy");
+  assert.deepEqual([line?.wasPriceText, line?.priceText, line?.note, line?.percentShown], ["4 517 Kč", "3 613 Kč", "kód", 25]);
+});

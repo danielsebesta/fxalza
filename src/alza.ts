@@ -475,13 +475,20 @@ export function buildBenefits(byTier: Map<string, TierResult>, shop: Shop = CZ, 
   // The no-levy price only matters on media the copyright levy actually loads; everywhere else it equals the basic price.
   const levyPrice = levy?.main;
   if (levyPrice && base && levyPrice.amount < base - 0.004) {
+    // a code takes off the price without the levy as well, so the line goes on to what is paid with both
+    let code: PriceCandidate | undefined;
+    for (const p of levy!.promos) {
+      if (p.coupon && p.priceType !== 4 && p.amount < (code ?? levyPrice).amount - 0.004) code = p;
+    }
+    const best = (code ?? levyPrice).amount;
     entries.push({
       kind: "levy",
       label: t.levy,
-      price: levyPrice.amount,
-      priceText: money(levyPrice.amount),
-      percent: percent(levyPrice.amount),
-      percentShown: shown(levyPrice.amount),
+      price: best,
+      priceText: money(best),
+      percent: percent(best),
+      percentShown: shown(best),
+      ...(code ? { wasPriceText: money(levyPrice.amount), note: promoTag(code, shop) } : {}),
     });
   }
 
