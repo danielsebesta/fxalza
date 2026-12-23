@@ -521,7 +521,7 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   const priceLine =
     p.priceText && !hasSale ? `${customEmoji ? emojiMd("alza_price", "🏷️") : "🏷️"} ${priceLabel} **${p.priceText}**` : null;
   const history = p.history ? historyLine(p.history, shop, p.price, true) : null;
-  const historyText = history ? `${customEmoji ? emojiMd("hlidac_shopu", "📈") : "📈"} ${history}` : null;
+  const historyText = history ? `>>> ${customEmoji ? emojiMd("hlidac_shopu", "📈") : "📈"} ${history}` : null;
   const giftText = p.gifts?.length ? giftLine(shop, p, true, customEmoji, carried) : null;
   const benefitLines = [
     ...(priceLine ? [priceLine] : []),
@@ -551,8 +551,9 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
     if (lines.length > 0) components.push({ type: 10, content: lines.map((l) => `- ${l}`).join("\n") });
     components.push({ type: 14 });
     // under the line, right above its button
-    const notes = [...(withHistory && historyText ? [historyText] : []), ...(withGifts && giftText ? [giftText] : [])];
-    if (notes.length > 0) components.push({ type: 10, content: `>>> ${notes.join("\n")}` });
+    if (withHistory && historyText) components.push({ type: 10, content: historyText });
+    // a text of its own, outside the quote: two lines of one text put their emoji right on top of each other
+    if (withGifts && giftText) components.push({ type: 10, content: giftText });
     components.push({
       type: 1,
       components: [
