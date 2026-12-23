@@ -522,10 +522,11 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
     p.priceText && !hasSale ? `${customEmoji ? emojiMd("alza_price", "🏷️") : "🏷️"} ${priceLabel} **${p.priceText}**` : null;
   const history = p.history ? historyLine(p.history, shop, p.price, true) : null;
   const historyText = history ? `>>> ${customEmoji ? emojiMd("hlidac_shopu", "📈") : "📈"} ${history}` : null;
-  const giftText = p.gifts?.length ? giftLine(shop, p, true, customEmoji, carried) : null;
   const benefitLines = [
     ...(priceLine ? [priceLine] : []),
     ...(p.benefits ?? []).map((b) => benefitLine(b, true, customEmoji)),
+    // Small text cannot be a list item and Discord strips spaces before it, the blank Braille sign keeps it under the prices.
+    ...(p.gifts?.length ? [`-# \u2800 ${giftLine(shop, p, true, customEmoji, carried)}`] : []),
     ...(p.partial ? [`-# ${t.partial}`] : []),
   ];
   const humanUrl = outbound(canonical, carried);
@@ -535,7 +536,7 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
 
   const desc = p.description ? discordMd(p.description) : "";
 
-  const build = (lines: string[], withThumb: boolean, withDesc = true, withHistory = true, withGifts = true): string => {
+  const build = (lines: string[], withThumb: boolean, withDesc = true, withHistory = true): string => {
     const summary = [`-# ${siteName(shop, partner)}`, titleLine, ...(withDesc && desc ? [desc] : [])].join("\n");
     const components: unknown[] = [];
     if (withThumb && img) {
@@ -548,12 +549,10 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
       components.push({ type: 10, content: summary });
     }
     // Discord refuses an empty text, so a product with no price has no field for it
-    if (lines.length > 0) components.push({ type: 10, content: lines.map((l) => `- ${l}`).join("\n") });
+    if (lines.length > 0) components.push({ type: 10, content: lines.map((l) => (l.startsWith("-# ") ? l : `- ${l}`)).join("\n") });
     components.push({ type: 14 });
     // under the line, right above its button
     if (withHistory && historyText) components.push({ type: 10, content: historyText });
-    // a text of its own, outside the quote: two lines of one text put their emoji right on top of each other
-    if (withGifts && giftText) components.push({ type: 10, content: giftText });
     components.push({
       type: 1,
       components: [
@@ -574,18 +573,16 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   };
 
   const fits = (json: string): boolean => Buffer.byteLength(json, "utf8") <= 2900;
-  // What does not fit goes in this order: the description, then the gifts, then the line of Hlídač shopů, then the prices from the last one up.
+  // What does not fit goes in this order: the description, then the line of Hlídač shopů, then the prices from the last one up.
   for (let n = benefitLines.length; n >= 0; n--) {
     for (const withHistory of [true, false]) {
-      for (const withGifts of [true, false]) {
-        for (const withDesc of [true, false]) {
-          const json = build(benefitLines.slice(0, n), true, withDesc, withHistory, withGifts);
-          if (fits(json)) return json;
-        }
+      for (const withDesc of [true, false]) {
+        const json = build(benefitLines.slice(0, n), true, withDesc, withHistory);
+        if (fits(json)) return json;
       }
     }
   }
-  const lean = build([], false, true, false, false);
+  const lean = build([], false, true, false);
   return fits(lean) ? lean : null;
 }
 
