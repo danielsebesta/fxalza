@@ -525,8 +525,7 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   const benefitLines = [
     ...(priceLine ? [priceLine] : []),
     ...(p.benefits ?? []).map((b) => benefitLine(b, true, customEmoji)),
-    // Small text cannot be a list item and Discord strips spaces before it, the blank Braille sign keeps it under the prices.
-    ...(p.gifts?.length ? [`-# \u2800 ${giftLine(shop, p, true, customEmoji, carried)}`] : []),
+    ...(p.gifts?.length ? [giftLine(shop, p, true, customEmoji, carried)] : []),
     ...(p.partial ? [`-# ${t.partial}`] : []),
   ];
   const humanUrl = outbound(canonical, carried);
