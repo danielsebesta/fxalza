@@ -521,11 +521,11 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   const priceLine =
     p.priceText && !hasSale ? `${customEmoji ? emojiMd("alza_price", "🏷️") : "🏷️"} ${priceLabel} **${p.priceText}**` : null;
   const history = p.history ? historyLine(p.history, shop, p.price, true) : null;
-  const historyText = history ? `>>> ${customEmoji ? emojiMd("hlidac_shopu", "📈") : "📈"} ${history}` : null;
+  const historyText = history ? `${customEmoji ? emojiMd("hlidac_shopu", "📈") : "📈"} ${history}` : null;
+  const giftText = p.gifts?.length ? giftLine(shop, p, true, customEmoji, carried) : null;
   const benefitLines = [
     ...(priceLine ? [priceLine] : []),
     ...(p.benefits ?? []).map((b) => benefitLine(b, true, customEmoji)),
-    ...(p.gifts?.length ? [giftLine(shop, p, true, customEmoji, carried)] : []),
     ...(p.partial ? [`-# ${t.partial}`] : []),
   ];
   const humanUrl = outbound(canonical, carried);
@@ -535,7 +535,7 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
 
   const desc = p.description ? discordMd(p.description) : "";
 
-  const build = (lines: string[], withThumb: boolean, withDesc = true, withHistory = true): string => {
+  const build = (lines: string[], withThumb: boolean, withDesc = true, withHistory = true, withGifts = true): string => {
     const summary = [`-# ${siteName(shop, partner)}`, titleLine, ...(withDesc && desc ? [desc] : [])].join("\n");
     const components: unknown[] = [];
     if (withThumb && img) {
@@ -551,7 +551,8 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
     if (lines.length > 0) components.push({ type: 10, content: lines.map((l) => `- ${l}`).join("\n") });
     components.push({ type: 14 });
     // under the line, right above its button
-    if (withHistory && historyText) components.push({ type: 10, content: historyText });
+    const notes = [...(withHistory && historyText ? [historyText] : []), ...(withGifts && giftText ? [giftText] : [])];
+    if (notes.length > 0) components.push({ type: 10, content: `>>> ${notes.join("\n")}` });
     components.push({
       type: 1,
       components: [
@@ -572,16 +573,18 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   };
 
   const fits = (json: string): boolean => Buffer.byteLength(json, "utf8") <= 2900;
-  // What does not fit goes in this order: the description, then the line of Hlídač shopů, then the prices from the last one up.
+  // What does not fit goes in this order: the description, then the gifts, then the line of Hlídač shopů, then the prices from the last one up.
   for (let n = benefitLines.length; n >= 0; n--) {
     for (const withHistory of [true, false]) {
-      for (const withDesc of [true, false]) {
-        const json = build(benefitLines.slice(0, n), true, withDesc, withHistory);
-        if (fits(json)) return json;
+      for (const withGifts of [true, false]) {
+        for (const withDesc of [true, false]) {
+          const json = build(benefitLines.slice(0, n), true, withDesc, withHistory, withGifts);
+          if (fits(json)) return json;
+        }
       }
     }
   }
-  const lean = build([], false, true, false);
+  const lean = build([], false, true, false, false);
   return fits(lean) ? lean : null;
 }
 
