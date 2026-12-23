@@ -525,9 +525,9 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   const benefitLines = [
     ...(priceLine ? [priceLine] : []),
     ...(p.benefits ?? []).map((b) => benefitLine(b, true, customEmoji)),
-    ...(p.gifts?.length ? [giftLine(shop, p, true, customEmoji, carried)] : []),
     ...(p.partial ? [`-# ${t.partial}`] : []),
   ];
+  const giftText = p.gifts?.length ? giftLine(shop, p, true, customEmoji, carried) : null;
   const humanUrl = outbound(canonical, carried);
   const openUrl = buttonUrl(humanUrl, outbound(canonical, partner?.query ?? ""));
   // Hlídač shopů looks the product up by this address, so it stays bare even on a partner's subdomain
@@ -535,7 +535,7 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
 
   const desc = p.description ? discordMd(p.description) : "";
 
-  const build = (lines: string[], withThumb: boolean, withDesc = true, withHistory = true): string => {
+  const build = (lines: string[], withThumb: boolean, withDesc = true, withHistory = true, withGifts = true): string => {
     const summary = [`-# ${siteName(shop, partner)}`, titleLine, ...(withDesc && desc ? [desc] : [])].join("\n");
     const components: unknown[] = [];
     if (withThumb && img) {
@@ -547,6 +547,8 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
     } else {
       components.push({ type: 10, content: summary });
     }
+    // right under the description, with a gap that sets it apart from the prices
+    if (withGifts && giftText) components.push({ type: 10, content: giftText }, { type: 14, divider: false });
     // Discord refuses an empty text, so a product with no price has no field for it
     if (lines.length > 0) components.push({ type: 10, content: lines.map((l) => (l.startsWith("-# ") ? l : `- ${l}`)).join("\n") });
     components.push({ type: 14 });
@@ -572,16 +574,18 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
   };
 
   const fits = (json: string): boolean => Buffer.byteLength(json, "utf8") <= 2900;
-  // What does not fit goes in this order: the description, then the line of Hlídač shopů, then the prices from the last one up.
+  // What does not fit goes in this order: the description, then the gifts, then the line of Hlídač shopů, then the prices from the last one up.
   for (let n = benefitLines.length; n >= 0; n--) {
     for (const withHistory of [true, false]) {
-      for (const withDesc of [true, false]) {
-        const json = build(benefitLines.slice(0, n), true, withDesc, withHistory);
-        if (fits(json)) return json;
+      for (const withGifts of [true, false]) {
+        for (const withDesc of [true, false]) {
+          const json = build(benefitLines.slice(0, n), true, withDesc, withHistory, withGifts);
+          if (fits(json)) return json;
+        }
       }
     }
   }
-  const lean = build([], false, true, false);
+  const lean = build([], false, true, false, false);
   return fits(lean) ? lean : null;
 }
 
