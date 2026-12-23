@@ -1,7 +1,7 @@
 import "./logfile.ts";
 import http from "node:http";
 import { readFileSync } from "node:fs";
-import { fetchKodList, fetchProduct, resolveProductPath, slugTitle, stopSidecar, UpstreamError, type BenefitEntry, type ProductData } from "./alza.ts";
+import { fetchKodList, fetchProduct, resolveProductPath, slugTitle, stopSidecar, UpstreamError, type BenefitEntry, type Gift, type ProductData } from "./alza.ts";
 import { platformOf, track, type TrackEvent } from "./analytics.ts";
 import { isKodPath, kodCodes, type KodList } from "./kodlist.ts";
 import { isExtensionHost, isRetryRequest, parseProductPath, withoutLanguagePrefix, type Parsed } from "./parse.ts";
@@ -12,7 +12,7 @@ import { benefitEmoji, emojiMd, emojiRef } from "./emoji.ts";
 import { printStartupReport } from "./startup.ts";
 import { historyLine } from "./history.ts";
 import { texts } from "./i18n.ts";
-import { ALL_SHOPS, CZ, SITE_APEX, partnerOfHost, shopByTld, shopOfHost, siteHost, siteUrl, type Partner, type Shop } from "./shops.ts";
+import { ALL_SHOPS, CZ, SITE_APEX, formatMoney, partnerOfHost, shopByTld, shopOfHost, siteHost, siteUrl, type Partner, type Shop } from "./shops.ts";
 import { DEMO_CSP, FAVICON_SVG, LANDING_CSP, LLMS_TXT, PUBLIC_URL, demoHtml, landingCsp, landingHtml, problemHtml, robotsTxt, sitemapXml } from "./landing.ts";
 import { landingTexts } from "./landing-i18n.ts";
 import { allowFetch, anonymizedIp, identify, rateTier, retryAfterSeconds, type Requester } from "./ratelimit.ts";
@@ -473,6 +473,40 @@ function benefitLine(e: BenefitEntry, rich = false, custom = false): string {
   return `${benefitEmoji(e, custom)} ${label} ${was}**${e.priceText}**${pct}`;
 }
 
+// How many gifts are named and how long a name may be, so the line stays one that can be taken in at a glance.
+const GIFTS_NAMED = 3;
+const GIFT_NAME_MAX = 40;
+// Alza prices some gifts at a token 1 Kč (a service that comes with the thing), which says nothing about what they are worth.
+const GIFT_WORTH_MIN: Record<Shop["currency"], number> = { CZK: 10, EUR: 0.5, HUF: 150 };
+
+// One line for everything that comes free with the product: a single gift with its price, more of them with what they are worth
+// together and the most valuable ones by name. The rich one links every name to the gift in the shop.
+function giftLine(shop: Shop, p: ProductData, rich = false, custom = false, carried = ""): string {
+  const t = texts(shop.lang);
+  const icon = custom ? emojiMd("alza_gift", "🎁") : "🎁";
+  const gifts = [...(p.gifts ?? [])].sort((a, b) => (b.price ?? 0) - (a.price ?? 0));
+  const total = gifts.reduce((n, g) => n + g.count, 0);
+  const sum = gifts.every((g) => g.price !== null) ? gifts.reduce((s, g) => s + g.price! * g.count, 0) : 0;
+  const worth = sum >= GIFT_WORTH_MIN[shop.currency] ? formatMoney(shop, sum) : null;
+  const brand = p.brand ? `${p.brand.toLowerCase()} ` : null;
+  const name = (g: Gift): string => {
+    // next to each other the gifts of the maker of the product do not need its name each
+    const bare = gifts.length > 1 && brand && g.name.toLowerCase().startsWith(brand) ? g.name.slice(brand.length) : g.name;
+    const short = bare.length > GIFT_NAME_MAX ? shortName(bare, GIFT_NAME_MAX) : bare;
+    let text = rich ? mdEsc(short) : short;
+    if (rich && g.id) {
+      // Alza goes by the id alone, what stands before it can be anything
+      const url = `https://${shop.host}/x-d${g.id}.htm`;
+      text = `[${text}](${mdUrl(carried ? outbound(url, carried) : url)})`;
+    }
+    return `${g.count > 1 ? `${g.count}× ` : ""}${text}`;
+  };
+  const rest = gifts.slice(GIFTS_NAMED).reduce((n, g) => n + g.count, 0);
+  const names = `${gifts.slice(0, GIFTS_NAMED).map(name).join(", ")}${rest ? ` ${t.moreGifts(rest)}` : ""}`;
+  if (total === 1) return `${icon} ${t.gift}: ${names}${worth ? ` (${worth})` : ""}`;
+  return `${icon} ${t.gifts(total, worth && rich ? `**${worth}**` : worth)}: ${names}`;
+}
+
 function stateText(p: ProductData): string {
   if (!p.condition) return p.availabilityText;
   return `${p.condition}, ${p.availabilityText.charAt(0).toLowerCase()}${p.availabilityText.slice(1)}`;
@@ -480,16 +514,18 @@ function stateText(p: ProductData): string {
 
 function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: string | null, carried: string, customEmoji: boolean, partner: Partner | null = null): string | null {
   const t = texts(shop.lang);
+  const priceLabel = p.availability === "NotSoldSeparately" ? t.worth : t.price;
   const titleUrl = carried ? outbound(canonical, carried) : canonical;
   const titleLine = `### **[${mdEsc(p.name)}](${mdUrl(titleUrl)})** (${stateText(p)})`;
   const hasSale = (p.benefits ?? []).some((b) => b.kind === "sale" || b.kind === "blackfriday");
   const priceLine =
-    p.priceText && !hasSale ? `${customEmoji ? emojiMd("alza_price", "🏷️") : "🏷️"} ${t.price} **${p.priceText}**` : null;
+    p.priceText && !hasSale ? `${customEmoji ? emojiMd("alza_price", "🏷️") : "🏷️"} ${priceLabel} **${p.priceText}**` : null;
   const history = p.history ? historyLine(p.history, shop, p.price, true) : null;
   const historyText = history ? `>>> ${customEmoji ? emojiMd("hlidac_shopu", "📈") : "📈"} ${history}` : null;
   const benefitLines = [
     ...(priceLine ? [priceLine] : []),
     ...(p.benefits ?? []).map((b) => benefitLine(b, true, customEmoji)),
+    ...(p.gifts?.length ? [giftLine(shop, p, true, customEmoji, carried)] : []),
     ...(p.partial ? [`-# ${t.partial}`] : []),
   ];
   const humanUrl = outbound(canonical, carried);
@@ -552,11 +588,17 @@ function componentEmbedJson(shop: Shop, p: ProductData, canonical: string, img: 
 function shortName(name: string, max = 70): string {
   if (name.length <= max) return name;
   const cut = name.slice(0, max);
-  return cut.slice(0, Math.max(cut.lastIndexOf(" "), 40)).replace(/[\s,;:-]+$/, "") + "…";
+  return cut.slice(0, Math.max(cut.lastIndexOf(" "), Math.min(40, Math.round(max * 0.6)))).replace(/[\s,;:-]+$/, "") + "…";
 }
 
 function embedHtml(shop: Shop, p: ProductData | null, path: string, stale: boolean, carried = "", missing = false, customEmoji = true, timedOut = false, everyLine = false, partner: Partner | null = null): string {
   const t = texts(shop.lang);
+  // What only comes with another thing has a worth and no offer: its club prices, coupons and price history would say
+  // something about a purchase nobody can make.
+  if (p?.availability === "NotSoldSeparately") {
+    const { history: _history, partial: _partial, ...rest } = p;
+    p = { ...rest, benefits: [] };
+  }
   const slugged = slugTitle(path);
   const productId = /-d(\d+)\.htm$/i.exec(path)?.[1];
   const fallbackTitle = slugged === "Produkt" && productId ? t.productFromAlza(productId) : slugged;
@@ -574,6 +616,7 @@ function embedHtml(shop: Shop, p: ProductData | null, path: string, stale: boole
     if (p.priceText && !offers.some((b) => b.kind === "sale" || b.kind === "blackfriday")) parts.push(p.priceText);
     // Discord shows the rest in the embed under it, everywhere else the description is all there is
     for (const b of customEmoji && !everyLine ? offers : p.benefits ?? []) parts.push(benefitLine(b));
+    if (p.gifts?.length && (!customEmoji || everyLine)) parts.push(giftLine(shop, p));
     const history = p.history && (!customEmoji || everyLine) ? historyLine(p.history, shop, p.price) : null;
     if (history) parts.push(`📈 ${history}`);
     if (stale) parts.push(t.stale);
@@ -623,7 +666,7 @@ function embedHtml(shop: Shop, p: ProductData | null, path: string, stale: boole
     .filter(Boolean)
     .join("\n  ");
 
-  const benefitRows = (p?.benefits ?? []).map((e) => `<li>${esc(benefitLine(e))}</li>`);
+  const benefitRows = [...(p?.benefits ?? []).map((e) => benefitLine(e)), ...(p?.gifts?.length ? [giftLine(shop, p)] : [])].map((l) => `<li>${esc(l)}</li>`);
   const bodyRows = [
     `<h1>${esc(title)}</h1>`,
     `<p>${esc(desc)}</p>`,

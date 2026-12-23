@@ -48,6 +48,15 @@ export interface QuantityDiscount {
   tiers: QuantityTier[];
 }
 
+// Something Alza adds to the product for free. The price is what it sells that thing for on its own.
+export interface Gift {
+  name: string;
+  count: number;
+  price: number | null;
+  // the product the gift is in the shop, for a link to it
+  id?: number;
+}
+
 export interface ProductData {
   id: string;
   name: string;
@@ -59,6 +68,7 @@ export interface ProductData {
   rating: number | null;
   ratingCount: number | null;
   quantity?: QuantityDiscount;
+  gifts?: Gift[];
   brand: string | null;
   description?: string;
   image: string | null;
@@ -557,6 +567,8 @@ export function withExactPercents(q: QuantityDiscount | null, steps: QuantitySte
 // Order matters: "není skladem" before "skladem", "prodej skončil" before a generic unavailable phrase.
 const STOCK_STATUS: Record<Shop["lang"], [RegExp, string][]> = {
   cs: [
+    // a thing that only comes with another one, as a gift mostly
+    [/nelze\s+koupit\s+samostatně/i, "NotSoldSeparately"],
     [/prodej\s+skončil/i, "Discontinued"],
     [/momentálně\s+nedostupné/i, "TemporarilyUnavailable"],
     [/vyprodáno/i, "SoldOut"],
@@ -568,6 +580,7 @@ const STOCK_STATUS: Record<Shop["lang"], [RegExp, string][]> = {
     [/skladem/i, "InStock"],
   ],
   sk: [
+    [/nie\s+je\s+možné\s+kúpiť\s+samostatne/i, "NotSoldSeparately"],
     [/predaj\s+skončil/i, "Discontinued"],
     [/momentálne\s+nedostupné/i, "TemporarilyUnavailable"],
     [/vypredané/i, "SoldOut"],
@@ -629,17 +642,59 @@ function quantitySteps(raw: unknown): QuantityStep[] {
   return raw.map((x) => ({ from: Number(x?.quantityFrom), percent: Number(x?.percentDiscount) })).filter((s) => Number.isInteger(s.from) && Number.isFinite(s.percent));
 }
 
-// never rejects
-async function fetchQuantitySteps(shop: Shop, id: string, budgetMs: number): Promise<QuantityStep[]> {
-  if (budgetMs <= 0) return [];
-  const asked = fetchUrl(productJsonUrl(shop, id), { headers: { Accept: "application/json" }, timeoutMs: budgetMs, workerStaggerMs: 400, optional: true, country: shop.country })
-    .then((res) => (res.status === 200 ? quantitySteps(JSON.parse(res.body)?.data?.quantityDiscounts) : []))
-    .catch(() => []);
+// Alza's names of gifts carry what only takes up room on the card: the word for a gift or a promotion at the start, the kind of
+// licence, a note on registering or redeeming, and what the thing is worth, which the card says itself.
+const GIFT_PREFIX = /^(?:(?:dárek|darček|ajándék|geschenk|promo)(?:\s*:\s*|\s+)|elektronick\S+\s+(?:klíč|kľúč|licence|licencia)\s+)+/i;
+const GIFT_NOISE = "regist|regisztr|nutn|uplatn|hodnot|érték|wert";
+const GIFT_NOTE = new RegExp(`\\s+[-–]\\s+(?:(?!\\s[-–]\\s).)*(?:${GIFT_NOISE})(?:(?!\\s[-–]\\s).)*`, "gi");
+const GIFT_ASIDE = new RegExp(`\\s*\\([^()]*(?:${GIFT_NOISE})[^()]*\\)`, "gi");
+
+export function parseGifts(raw: unknown): Gift[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((x) => {
+    if (!x || x.is_enabled === false || typeof x.name !== "string") return [];
+    const name = decodeEntities(x.name).replace(GIFT_PREFIX, "").replace(GIFT_ASIDE, "").replace(GIFT_NOTE, "").replace(/\s+/g, " ").trim();
+    if (!name) return [];
+    const count = Number.isInteger(x.count) && x.count > 1 ? x.count : 1;
+    return [{ name, count, price: typeof x.price === "string" ? parsePriceText(x.price) : null, ...(Number.isSafeInteger(x.id) && x.id > 0 ? { id: x.id as number } : {}) }];
+  });
+}
+
+// What only the product JSON has: the quantity steps with their exact percents and the gifts.
+interface Extras {
+  steps: QuantityStep[];
+  gifts: Gift[];
+}
+
+const NO_EXTRAS: Extras = { steps: [], gifts: [] };
+
+// the answer if it is here within ms, the fallback when it is not
+async function within<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<QuantityStep[]>((resolve) => (timer = setTimeout(() => resolve([]), budgetMs)));
-  const steps = await Promise.race([asked, late]);
+  const late = new Promise<T>((resolve) => (timer = setTimeout(() => resolve(fallback), Math.max(0, ms))));
+  const value = await Promise.race([promise, late]);
   clearTimeout(timer);
-  return steps;
+  return value;
+}
+
+// never rejects
+async function fetchExtras(shop: Shop, id: string, budgetMs: number): Promise<Extras> {
+  if (budgetMs <= 0) return NO_EXTRAS;
+  try {
+    const res = await fetchUrl(productJsonUrl(shop, id), {
+      headers: { Accept: "application/json" },
+      timeoutMs: budgetMs,
+      workerStaggerMs: 400,
+      optional: true,
+      country: shop.country,
+      valid: (body) => !!JSON.parse(body)?.data?.name,
+    });
+    if (res.status !== 200) return NO_EXTRAS;
+    const d = JSON.parse(res.body)?.data;
+    return { steps: quantitySteps(d?.quantityDiscounts), gifts: parseGifts(d?.promos) };
+  } catch {
+    return NO_EXTRAS;
+  }
 }
 
 // The "Množstevní slevy" block of the page: a promo line and a hidden repeater with one row per count
@@ -1074,12 +1129,18 @@ export async function fetchProduct(
     : Promise.resolve({ entries: [], complete: true });
   // neither of these two rejects, so they are safe to leave behind when the page below fails
   const historyPromise = fetchPriceHistory(shop, id);
+  // the gifts are only in the product JSON, so it is asked for beside the page
+  const extrasPromise = BENEFITS_ENABLED ? fetchExtras(shop, id, BENEFITS_BUDGET_MS) : null;
 
   const page = await fetchPage(shop, id, path, benefitsDeadline);
   blackFriday = page.blackFriday;
   quantity = page.quantity;
   // does not hold the card past the time the price tiers have
-  const stepsPromise = quantity?.tiers.length ? fetchQuantitySteps(shop, id, Math.min(STEPS_BUDGET_MS, benefitsDeadline - Date.now())) : Promise.resolve([]);
+  const needsSteps = !!quantity?.tiers.length;
+  const stepsBudget = Math.min(STEPS_BUDGET_MS, benefitsDeadline - Date.now());
+  const stepsPromise: Promise<QuantityStep[]> = needsSteps
+    ? within(extrasPromise ?? fetchExtras(shop, id, stepsBudget), stepsBudget, NO_EXTRAS).then((x) => x.steps)
+    : Promise.resolve([]);
   const { price, rating, ratingCount, condition, availability } = page;
   let image = page.image;
 
@@ -1116,6 +1177,8 @@ export async function fetchProduct(
 
   const history = await historyPromise;
   steps = await stepsPromise;
+  // like the price tiers, the gifts are waited for until the deadline and no longer
+  const gifts = extrasPromise ? (await within(extrasPromise, benefitsDeadline - Date.now(), NO_EXTRAS)).gifts : [];
 
   return {
     id,
@@ -1128,6 +1191,7 @@ export async function fetchProduct(
     rating,
     ratingCount,
     ...(quantity ? { quantity } : {}),
+    ...(gifts.length ? { gifts } : {}),
     brand: page.brand,
     ...(cleanDescription(page.description) ? { description: cleanDescription(page.description)! } : {}),
     image,

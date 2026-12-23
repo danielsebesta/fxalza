@@ -20,6 +20,12 @@ export interface Texts {
   tagCashback: string;
   tagPromo: string;
   price: string;
+  // stands for the price of a thing that cannot be bought on its own
+  worth: string;
+  gift: string;
+  // of two and more gifts, the worth is left out when Alza gives no price for one of them
+  gifts: (n: number, worth: string | null) => string;
+  moreGifts: (n: number) => string;
   partial: string;
   open: string;
   stale: string;
@@ -34,6 +40,7 @@ export interface Texts {
 
 const cs: Texts = {
   availability: {
+    NotSoldSeparately: "Nelze koupit samostatně",
     InStock: "Skladem",
     SupplierStock: "Skladem u dodavatele",
     OnTheWay: "Na cestě",
@@ -66,6 +73,10 @@ const cs: Texts = {
   tagCashback: "cashback",
   tagPromo: "akce",
   price: "Cena",
+  worth: "Hodnota",
+  gift: "Dárek",
+  gifts: (n, worth) => `${n} ${n < 5 ? "dárky" : "dárků"}${worth ? ` v hodnotě ${worth}` : ""}`,
+  moreGifts: (n) => `a ${n} ${n < 5 ? "další" : "dalších"}`,
   partial: "Některé ceny se nestihly načíst. Připiš na konec odkazu otazník (?) a pošli ho znovu.",
   open: "Otevřít na Alze",
   stale: "data mohou být starší",
@@ -79,6 +90,7 @@ const cs: Texts = {
 
 const sk: Texts = {
   availability: {
+    NotSoldSeparately: "Nedá sa kúpiť samostatne",
     InStock: "Skladom",
     SupplierStock: "Skladom u dodávateľa",
     OnTheWay: "Na ceste",
@@ -111,6 +123,10 @@ const sk: Texts = {
   tagCashback: "cashback",
   tagPromo: "akcia",
   price: "Cena",
+  worth: "Hodnota",
+  gift: "Darček",
+  gifts: (n, worth) => `${n} ${n < 5 ? "darčeky" : "darčekov"}${worth ? ` v hodnote ${worth}` : ""}`,
+  moreGifts: (n) => `a ${n} ${n === 1 ? "ďalší" : n < 5 ? "ďalšie" : "ďalších"}`,
   partial: "Niektoré ceny sa nestihli načítať. Pripíš na koniec odkazu otáznik (?) a pošli ho znova.",
   open: "Otvoriť na Alze",
   stale: "údaje môžu byť staršie",
@@ -124,6 +140,7 @@ const sk: Texts = {
 
 const hu: Texts = {
   availability: {
+    NotSoldSeparately: "Külön nem vásárolható meg",
     InStock: "Raktáron",
     SupplierStock: "Beszállítónál raktáron",
     OnTheWay: "Úton",
@@ -156,6 +173,10 @@ const hu: Texts = {
   tagCashback: "cashback",
   tagPromo: "akció",
   price: "Ár",
+  worth: "Érték",
+  gift: "Ajándék",
+  gifts: (n, worth) => `${n} ajándék${worth ? ` ${worth} értékben` : ""}`,
+  moreGifts: (n) => `és még ${n}`,
   partial: "Néhány ár nem töltődött be időben. Írj kérdőjelet (?) a link végére, és küldd el újra.",
   open: "Megnyitás az Alzán",
   stale: "az adatok régebbiek lehetnek",
@@ -168,6 +189,7 @@ const hu: Texts = {
 
 const de: Texts = {
   availability: {
+    NotSoldSeparately: "Nicht einzeln erhältlich",
     InStock: "Auf Lager",
     SupplierStock: "Beim Lieferanten auf Lager",
     OnTheWay: "Unterwegs",
@@ -200,6 +222,10 @@ const de: Texts = {
   tagCashback: "Cashback",
   tagPromo: "Aktion",
   price: "Preis",
+  worth: "Wert",
+  gift: "Geschenk",
+  gifts: (n, worth) => `${n} Geschenke${worth ? ` im Wert von ${worth}` : ""}`,
+  moreGifts: (n) => `und ${n} ${n === 1 ? "weiteres" : "weitere"}`,
   partial: "Einige Preise wurden nicht rechtzeitig geladen. Hänge ein Fragezeichen (?) ans Ende des Links und sende ihn erneut.",
   open: "Bei Alza öffnen",
   stale: "Daten können älter sein",
